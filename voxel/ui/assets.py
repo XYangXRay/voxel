@@ -7,6 +7,101 @@ lets the UI be restyled or extended without touching the pipeline or render
 code.
 """
 
+import base64
+import functools
+import io
+
+# Voxel logo: an isometric cube split into a 2x2x2 voxel grid, front voxel lit.
+VOXEL_LOGO_SVG = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<g stroke='#0f2a4d' stroke-width='2.5' stroke-linejoin='round'>"
+    "<polygon points='32,5 57,19 32,33 7,19' fill='#8ec2ff'/>"
+    "<polygon points='7,19 32,33 32,60 7,46' fill='#3a7bff'/>"
+    "<polygon points='57,19 57,46 32,60 32,33' fill='#1e4f9e'/>"
+    "</g>"
+    "<g stroke='#ffffff' stroke-opacity='0.75' stroke-width='1.6' fill='none'>"
+    "<path d='M19.5,12 L44.5,26 M44.5,12 L19.5,26'/>"
+    "<path d='M19.5,26 L19.5,53 M7,32.5 L32,46.5'/>"
+    "<path d='M44.5,26 L44.5,53 M32,46.5 L57,32.5'/>"
+    "</g>"
+    # lit voxel at the front-top corner
+    "<g stroke='#7a4a00' stroke-width='1.2' stroke-linejoin='round'>"
+    "<polygon points='32,19 44.5,26 32,33 19.5,26' fill='#ffd54a'/>"
+    "<polygon points='19.5,26 32,33 32,46.5 19.5,39.5' fill='#f5a623'/>"
+    "<polygon points='44.5,26 44.5,39.5 32,46.5 32,33' fill='#c77d0a'/>"
+    "</g>"
+    "</svg>"
+)
+VOXEL_FAVICON = "data:image/svg+xml;base64," + base64.b64encode(
+    VOXEL_LOGO_SVG.encode()
+).decode()
+
+_LOGO_POLYS = [  # (points, fill, outline, width) in the 64x64 SVG frame
+    ([(32, 5), (57, 19), (32, 33), (7, 19)], "#8ec2ff", "#0f2a4d", 2.5),
+    ([(7, 19), (32, 33), (32, 60), (7, 46)], "#3a7bff", "#0f2a4d", 2.5),
+    ([(57, 19), (57, 46), (32, 60), (32, 33)], "#1e4f9e", "#0f2a4d", 2.5),
+]
+_LOGO_GRID = [
+    ((19.5, 12), (44.5, 26)), ((44.5, 12), (19.5, 26)),
+    ((19.5, 26), (19.5, 53)), ((7, 32.5), (32, 46.5)),
+    ((44.5, 26), (44.5, 53)), ((32, 46.5), (57, 32.5)),
+]
+_LOGO_LIT = [
+    ([(32, 19), (44.5, 26), (32, 33), (19.5, 26)], "#ffd54a", "#7a4a00", 1.2),
+    ([(19.5, 26), (32, 33), (32, 46.5), (19.5, 39.5)], "#f5a623", "#7a4a00", 1.2),
+    ([(44.5, 26), (44.5, 39.5), (32, 46.5), (32, 33)], "#c77d0a", "#7a4a00", 1.2),
+]
+
+
+@functools.lru_cache(maxsize=None)
+def voxel_logo_png(size: int = 64) -> bytes:
+    """Rasterize the Voxel logo to PNG (browsers like Safari ignore SVG favicons)."""
+    from PIL import Image, ImageDraw
+
+    ss = 4  # supersample, then downscale for anti-aliasing
+    k = size * ss / 64.0
+    img = Image.new("RGBA", (size * ss, size * ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    def pts(points):
+        return [(x * k, y * k) for x, y in points]
+
+    for group in (_LOGO_POLYS, None, _LOGO_LIT):
+        if group is None:
+            for a, b in _LOGO_GRID:
+                draw.line(pts([a, b]), fill=(255, 255, 255, 190), width=max(1, round(1.6 * k)))
+            continue
+        for points, fill, outline, width in group:
+            draw.polygon(pts(points), fill=fill)
+            p = pts(points)
+            draw.line(p + [p[0]], fill=outline, width=max(1, round(width * k)), joint="curve")
+
+    buf = io.BytesIO()
+    img.resize((size, size), Image.LANCZOS).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def install_favicon(server, title: str = "Voxel") -> None:
+    """Set the browser tab title and serve the Voxel logo in place of trame's."""
+    server.state.trame__title = title
+    # New URL so browsers don't reuse a cached trame logo.
+    server.state.trame__favicon = "logo.png?v=voxel"
+
+    @server.controller.add("on_server_bind")
+    def _serve_logo(wslink_server):
+        from aiohttp import web
+
+        async def _logo(_request):
+            return web.Response(
+                body=voxel_logo_png(64),
+                content_type="image/png",
+                headers={"Cache-Control": "no-cache"},
+            )
+
+        # Routes added here take precedence over trame's static files.
+        wslink_server.app.router.add_get("/logo.png", _logo)
+        wslink_server.app.router.add_get("/favicon.ico", _logo)
+
 # Colormap choices offered in the View-tab / layer-panel colormap dropdowns.
 COLORMAP_NAMES = [
     "viridis",

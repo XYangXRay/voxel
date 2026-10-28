@@ -5,6 +5,11 @@ __pycache__/
 # Pixi
 .pixi/
 
+# Rust build output (voxel_core)
+target/
+*.so
+*.pyd
+
 # VS Code settings
 .vscode/
 
@@ -26,6 +31,7 @@ sim_catalog.db
 
 tests/*
 !tests/test_import_isolation.py
+!tests/test_voxel_core.py
 
 setup/
 

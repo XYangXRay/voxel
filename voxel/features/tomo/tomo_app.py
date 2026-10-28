@@ -57,6 +57,7 @@ from voxel.features.base import FeatureContext
 from voxel.features.tomo import ui as tomo_ui
 from voxel.features.tomo.feature import TomographyFeature
 from voxel.features.tomo import pipeline as tomo_pipeline
+from voxel.ui.assets import install_favicon
 
 
 def create_tomo_server():
@@ -219,6 +220,7 @@ def create_tomo_server():
     ##########################
     server = get_server(name="tomo_app")
     state, ctrl = server.state, server.controller
+    install_favicon(server, "Voxel · Tomography")
 
     state.drawer_split = 0.5  # fraction of drawer height given to the Pipeline section
 

@@ -1,0 +1,19 @@
+[package]
+name = "voxel_core"
+version = "0.1.0"
+edition = "2021"
+description = "Native reciprocal-space conversion and 3D gridding for Voxel (replaces xrayutilities)."
+publish = false
+
+[lib]
+name = "voxel_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.25", features = ["extension-module", "abi3-py39"] }
+numpy = "0.25"
+rayon = "1.10"
+
+[profile.release]
+lto = true
+codegen-units = 1

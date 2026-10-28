@@ -3,7 +3,9 @@ from collections.abc import Sequence
 from typing import Tuple, Union
 
 import numpy as np
-import xrayutilities as xu
+
+# Native (Rust) replacement for the xrayutilities API subset used here.
+from . import qspace as xu
 
 try:
     from scipy.interpolate import griddata  # type: ignore
@@ -250,7 +252,7 @@ class RSMBuilder:
         r_i = (0, 1, 0)
 
         # QConversion (sample first, then detector)
-        self.qconv = xu.experiment.QConversion(
+        self.qconv = xu.QConversion(
             sampleAxis, detectorAxis, r_i, wl=lam_A
         )
 
@@ -539,11 +541,11 @@ class RSMBuilder:
             qx, qy, qz = self.qconv.area(
                 *angs, wl=self.qconv.wavelength, deg=True
             )
-            Qf = np.stack((qx, qy, qz), axis=-1).astype(self.dtype, copy=False)
+            Q64 = np.stack((qx, qy, qz), axis=-1)
+            Qf = Q64.astype(self.dtype, copy=False)
 
             # HKL via UB (2π convention for XU). Allow per-frame UB override.
             UB_row = getattr(row, "ub", None)
-            # print(UB_row)
             UB2pi = (
                 np.asarray(UB_row, dtype=np.float64)
                 if UB_row is not None
@@ -552,13 +554,8 @@ class RSMBuilder:
             if not self.ub_includes_2pi and UB_row is not None:
                 UB2pi = _TWO_PI * UB2pi
 
-            h, k, l_hkl = self.qconv.area(
-                *angs, wl=self.qconv.wavelength, deg=True, UB=UB2pi
-            )
-            # manually apply -1 to h to convert from XU to HKL convention
-            HKLf = np.stack((h, k, l_hkl), axis=-1).astype(
-                self.dtype, copy=False
-            )
+            # Q_sample = UB·hkl, so hkl = UB⁻¹·Q (same result as area(..., UB=UB) without a second pass).
+            HKLf = (Q64 @ np.linalg.inv(UB2pi).T).astype(self.dtype, copy=False)
 
             Q_samp[idx] = Qf
             HKL[idx] = HKLf

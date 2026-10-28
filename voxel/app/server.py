@@ -105,6 +105,7 @@ from voxel.visualization.colormaps import (
 from voxel.ui.assets import (
     COLORMAP_NAMES,
     DEFAULT_FRAME_COUNT,
+    install_favicon,
     _EYE_ON_SVG,
     _EYE_OFF_SVG,
 )
@@ -129,6 +130,7 @@ def create_server():
 
     server = get_server(name="voxel_web", client_type="vue3")
     state, ctrl = server.state, server.controller
+    install_favicon(server, "Voxel")
 
     state.setdefault("current_view", "RSM")
 
@@ -3566,8 +3568,41 @@ def create_server():
         # "X_ConfigureWindow BadValue (0x0)" error that kills the server.
         html.Style(
             "* { box-sizing: border-box; }"
-            "html, body { margin: 0; height: 100%; font-family: sans-serif; }"
+            "html, body { margin: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "
+            "'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; color: #1f2633; "
+            "-webkit-font-smoothing: antialiased; }"
             "input, select, button, textarea { font-family: inherit; }"
+            # ---- Theme: form controls in the light panels (CSS only; no layout/JS cost)
+            "#control_panel input:not([type=checkbox]):not([type=radio]):not([type=range]),"
+            "#control_panel select, #control_panel textarea,"
+            "#voxel_chat_panel textarea, .vx-modal input {"
+            " padding: 6px 9px; font-size: 0.86rem; color: #1f2633; background: #ffffff;"
+            " border: 1px solid #d3d9e3; border-radius: 6px; outline: none;"
+            " transition: border-color 0.12s, box-shadow 0.12s; }"
+            "#control_panel input:not([type=checkbox]):not([type=radio]):not([type=range]):hover,"
+            "#control_panel select:hover, #control_panel textarea:hover { border-color: #aebbd0; }"
+            "#control_panel input:focus, #control_panel select:focus, #control_panel textarea:focus,"
+            "#voxel_chat_panel textarea:focus {"
+            " border-color: #3a7bff; box-shadow: 0 0 0 3px rgba(58,123,255,0.16); }"
+            "#control_panel input[readonly] { background: #f7f9fc; }"
+            "#control_panel input:disabled, #control_panel select:disabled { background: #f1f3f6; color: #8a93a3; }"
+            "input[type=checkbox], input[type=radio] { accent-color: #3a7bff; }"
+            "#control_panel button, #voxel_chat_panel button, .vx-modal button, .vx-header-btn {"
+            " font-size: 0.86rem; font-weight: 600; color: #1e3a5f; background: #f3f6fb;"
+            " border: 1px solid #cdd8ea; border-radius: 8px;"
+            " transition: background-color 0.12s, border-color 0.12s, color 0.12s; }"
+            "#control_panel button:hover:not(:disabled), #voxel_chat_panel button:hover,"
+            ".vx-modal button:hover, .vx-header-btn:hover {"
+            " background: #e4edff; border-color: #3a7bff; color: #1e4f9e; }"
+            "#control_panel button:active:not(:disabled) { background: #d6e4ff; }"
+            "#control_panel button:focus-visible { outline: 2px solid #3a7bff; outline-offset: 1px; }"
+            "#control_panel strong { color: #1e3a5f; font-size: 0.86rem; letter-spacing: 0.02em; }"
+            "#control_panel hr { border: none; border-top: 1px solid #e6e9ef !important; }"
+            # Thin scrollbars for the side panels
+            "#control_panel::-webkit-scrollbar { width: 8px; }"
+            "#control_panel::-webkit-scrollbar-thumb { background: #d5dbe5; border-radius: 4px; }"
+            "#control_panel::-webkit-scrollbar-thumb:hover { background: #b9c3d3; }"
+            "#control_panel { scrollbar-width: thin; scrollbar-color: #d5dbe5 transparent; }"
             # Long rectangular frame slider: flat rectangular track with a
             # rectangular thumb sized to sit inside the bar.
             "input.frame-slider { -webkit-appearance: none; appearance: none; "
@@ -3626,8 +3661,8 @@ def create_server():
         with html.Div(  # top header bar with the sidebar toggle and title
             style=(
                 "display:flex; align-items:center; gap:12px; height:64px; flex:0 0 auto; "
-                "padding:8px 16px; border-bottom:1px solid #e0e0e0; "
-                "background:#ffffff; color:rgba(0,0,0,0.87); font-family:sans-serif;"
+                "padding:8px 18px 8px 10px; border-bottom:1px solid #e6e9ef; "
+                "background:#ffffff; color:#1f2633;"
             )
         ):
             html.Button( 
@@ -3635,24 +3670,28 @@ def create_server():
                 click="sidebar_open = !sidebar_open",
                 title="Toggle sidebar",
                 style=(
-                    "font-size:1.9rem; line-height:1; background:none; border:none; "
-                    "cursor:pointer; padding:4px 10px; color:rgba(0,0,0,0.87);"
+                    "font-size:1.45rem; line-height:1; background:none; border:none; "
+                    "cursor:pointer; padding:6px 10px; color:#4a5568; border-radius:8px;"
                 ),
             )
+            html.Img(src="logo.png", alt="", style="width:36px; height:36px; flex:none;")
             with html.Div():
-                html.H2("Voxel", style="margin:0; font-size:1.5rem;")
+                html.H2(
+                    "Voxel",
+                    style="margin:0; font-size:1.3rem; font-weight:700; letter-spacing:-0.01em; color:#0f2a4d;",
+                )
                 html.P(
                     "Data Processing, Reconstruction, and Visualisation for 3D Reciprocal Space Maps and Tomography.",
-                    style="margin:0; font-size:0.9rem; color:#666;",
+                    style="margin:0; font-size:0.82rem; color:#6b7385;",
                 )
             html.Button(
                 "\U0001F4AC Assistant",
                 click="chat_open = !chat_open",
                 title="Chat with the LLM assistant",
+                classes="vx-header-btn",
                 style=(
-                    "`margin-left:auto; padding:6px 14px; cursor:pointer; font-size:0.95rem; "
-                    "border:1px solid #a0b8d4; border-radius:6px; "
-                    "background:${chat_open ? '#d4e4fa' : '#ffffff'};`",
+                    "`margin-left:auto; padding:7px 14px; cursor:pointer; "
+                    "${chat_open ? 'background:#e4edff; border-color:#3a7bff;' : ''}`",
                 ),
             )
             # with html.Div(  # right-aligned view selector buttons
@@ -3689,14 +3728,14 @@ def create_server():
             style=( 
                 "display:flex; flex-direction:row; align-items:stretch; "
                 "height:calc(100vh - 64px); overflow:hidden; margin:0; padding:0; "
-                "background:#ffffff; color:rgba(0,0,0,0.87); font-family:sans-serif;"
+                "background:#ffffff; color:#1f2633;"
             )
         ):
             with html.Div( # left control panel with tabs
                 id="control_panel",
                 v_show="sidebar_open",
                 style=( # left control panel: width is adjusted via the drag grip on its right edge
-                    "width:310px; min-width:200px; max-width:50vw; flex:none; height:100%; padding:16px; "
+                    "width:310px; min-width:200px; max-width:50vw; flex:none; height:100%; padding:14px 14px 18px; "
                     "overflow:auto; background:#ffffff;"
                 )
             ):
@@ -3706,7 +3745,7 @@ def create_server():
                 feature.build_tabs(ctx)
 
                 # ---- Status (always visible, below the accordion) ----------
-                html.Hr(style="border-color:#e0e0e0; margin:16px 0;")
+                html.Hr(style="margin:16px 0 12px;")
                 html.Strong("Status")
                 # Scrollable status history. `flex-direction:column-reverse`
                 # keeps the view pinned to the newest message (rendered last in
@@ -3715,9 +3754,9 @@ def create_server():
                 with html.Div(
                     style=(
                         "display:flex; flex-direction:column-reverse; "
-                        "max-height:180px; overflow-y:auto; background:#f5f5f5; "
-                        "padding:12px; border-radius:6px; margin-top:8px; "
-                        "color:rgba(0,0,0,0.87); border:1px solid #e0e0e0; "
+                        "max-height:180px; overflow-y:auto; background:#f7f9fc; "
+                        "padding:10px 12px; border-radius:8px; margin-top:8px; "
+                        "color:#2b3340; border:1px solid #e3e8f0; "
                         "min-height:90px;"
                     ),
                 ):
@@ -3726,16 +3765,20 @@ def create_server():
                         v_for="(line, i) in [...status_log].reverse()",
                         key="i",
                         style=(
-                            "white-space:pre-wrap; font-family:monospace; "
-                            "font-size:0.85rem; padding:2px 0;"
+                            "white-space:pre-wrap; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; "
+                            "font-size:0.78rem; line-height:1.45; padding:1px 0;"
                         ),
                     )
-                with html.P(style="font-size:0.90rem; margin-top:12px; color:#666;"):
-                    html.Span("Scalar range: ")
-                    html.Strong(v_text="scalar_range")
-                    html.Br()
-                    html.Span("Dimensions: ")
-                    html.Strong(v_text="volume_dims")
+                with html.Div(
+                    style=(
+                        "display:grid; grid-template-columns:auto 1fr; gap:4px 10px; "
+                        "font-size:0.82rem; margin-top:12px; color:#6b7385;"
+                    )
+                ):
+                    html.Span("Scalar range")
+                    html.Span(v_text="scalar_range", style="color:#1f2633; font-weight:600;")
+                    html.Span("Dimensions")
+                    html.Span(v_text="volume_dims", style="color:#1f2633; font-weight:600;")
             # Drag grip: click-and-drag the vertical 3-dot handle to resize the
             # left panel. Resizing is handled entirely client-side (no server
             # round-trip) by adjusting the panel element's width on pointermove,
@@ -3746,30 +3789,32 @@ def create_server():
                 title="Drag to resize panel",
                 mousedown=(
                     "$event.preventDefault();"
-                    "var p=document.getElementById('control_panel');"
+                    # Vue templates don't expose document/window; reach them via the event.
+                    "var d=$event.currentTarget.ownerDocument, w=$event.view;"
+                    "var p=d.getElementById('control_panel');"
                     "if(!p){return;}"
                     "var sx=$event.clientX;"
                     "var sw=p.getBoundingClientRect().width;"
                     "function mv(e){"
-                    "var w=Math.max(200, Math.min(window.innerWidth/2, sw+e.clientX-sx));"
-                    "p.style.width=w+'px';"
+                    "var nw=Math.max(200, Math.min(w.innerWidth/2, sw+e.clientX-sx));"
+                    "p.style.width=nw+'px';"
                     "}"
                     "function up(){"
-                    "document.removeEventListener('pointermove',mv);"
-                    "document.removeEventListener('pointerup',up);"
-                    "document.body.style.userSelect='';"
-                    "document.body.style.cursor='';"
+                    "d.removeEventListener('pointermove',mv);"
+                    "d.removeEventListener('pointerup',up);"
+                    "d.body.style.userSelect='';"
+                    "d.body.style.cursor='';"
                     "}"
-                    "document.body.style.userSelect='none';"
-                    "document.body.style.cursor='col-resize';"
-                    "document.addEventListener('pointermove',mv);"
-                    "document.addEventListener('pointerup',up);"
+                    "d.body.style.userSelect='none';"
+                    "d.body.style.cursor='col-resize';"
+                    "d.addEventListener('pointermove',mv);"
+                    "d.addEventListener('pointerup',up);"
                 ),
                 style=(
-                    "flex:0 0 16px; align-self:stretch; cursor:col-resize; "
+                    "flex:0 0 10px; align-self:stretch; cursor:col-resize; "
                     "display:flex; align-items:center; justify-content:center; "
-                    "background:#f0f0f0; border-right:1px solid #e0e0e0; "
-                    "color:#9e9e9e; font-size:1.2rem; line-height:1; "
+                    "background:#f6f7f9; border-left:1px solid #e6e9ef; border-right:1px solid #e6e9ef; "
+                    "color:#aab3c2; font-size:1rem; line-height:1; "
                     "user-select:none; touch-action:none;"
                 ),
             )
@@ -3993,10 +4038,12 @@ def create_server():
             ),
         ):
             with html.Div(
+                classes="vx-modal",
                 style=(
                     "width:600px; max-width:90vw; max-height:70vh; background:#ffffff; "
-                    "border:1px solid #e0e0e0; border-radius:8px; padding:16px; box-sizing:border-box; "
-                    "display:flex; flex-direction:column; color:rgba(0,0,0,0.87);"
+                    "border:1px solid #e3e8f0; border-radius:12px; padding:18px; box-sizing:border-box; "
+                    "display:flex; flex-direction:column; color:#1f2633; "
+                    "box-shadow:0 12px 40px rgba(15,42,77,0.25);"
                 ),
             ):
                 html.H3(v_text="fb_title", style="margin:0 0 8px 0;")
