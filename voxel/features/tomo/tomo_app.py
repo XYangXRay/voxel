@@ -48,6 +48,7 @@ from vtkmodules.vtkRenderingImage import vtkImageResliceMapper # maps a 3D volum
 from vtkmodules.util import numpy_support
 
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera # allows the user to rotate/zoom/pan the view with mouse interactions (trackball style)
+from vtkmodules.vtkInteractionStyle import vtkInteractorStyleImage  # 2D pan/zoom for the projection viewer
 import vtkmodules.vtkInteractionStyle  # noqa – required
 import vtkmodules.vtkRenderingOpenGL2  # noqa – required
 # the above two imports are needed to ensure the appropriate VTK rendering and interaction styles are registered, even if we don't directly reference them in the code
@@ -63,7 +64,10 @@ def create_tomo_server():
     # VTK pipeline #
     ################
     renderer = vtkRenderer()
-    renderer.SetBackground(0.1, 0.1, 0.1)  # dark gray background
+    # Vertical gradient: Background is the bottom color, Background2 the top.
+    renderer.GradientBackgroundOn()
+    renderer.SetBackground(0.02, 0.05, 0.20)  # deep dark blue
+    renderer.SetBackground2(0.85, 0.86, 0.88)  # bright gray
 
     render_window = vtkRenderWindow()
     render_window.AddRenderer(renderer)
@@ -72,7 +76,9 @@ def create_tomo_server():
 
     interactor = vtkRenderWindowInteractor()
     interactor.SetRenderWindow(render_window)
-    interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
+    style_3d = vtkInteractorStyleTrackballCamera()
+    style_2d = vtkInteractorStyleImage()
+    interactor.SetInteractorStyle(style_3d)
     interactor.EnableRenderOff()
 
     volume_mapper = vtkSmartVolumeMapper()
@@ -224,8 +230,8 @@ def create_tomo_server():
     state.setdefault("loaded", False)
 
     # Colormap / contrast / blend / lighting
-    state.setdefault("colormap", "coolwarm")
-    state.setdefault("colormap_preview", COLORMAP_PREVIEWS.get("coolwarm", ""))
+    state.setdefault("colormap", "gray")
+    state.setdefault("colormap_preview", COLORMAP_PREVIEWS.get("gray", ""))
     state.setdefault("contrast_low", 0.0)   # fraction of data range [0..1]
     state.setdefault("contrast_high", 1.0)
     state.setdefault("blend_mode", 0)        # 0=Composite, 1=MaxIP, 2=MinIP, 3=Average
@@ -268,12 +274,32 @@ def create_tomo_server():
     # Tilt series projection slider bar
     state.setdefault("tomo_projection_index", 0)
     state.setdefault("tomo_projection_max", 0)
+    state.setdefault("tomo_projection_view", False)
+    state.setdefault("tomo_projection_angle", "")
+    state.setdefault("tomo_playing", False)
+    # Volumes can be shown in 3D or as z slices in the 2D frame viewer.
+    state.setdefault("tomo_volume_mode", "3d")
+    state.setdefault("tomo_has_volume", False)
+    state.setdefault("tomo_stack_kind", "projection")  # what the 2D viewer is scrubbing
+    state.setdefault("tomo_angle_source", "")
     state.setdefault("tomo_is_open_data", False)
     state.setdefault("tomo_is_tilt_series", False)
+    state.setdefault("tomo_is_recon", False)
+    state.setdefault("tomo_recon_running", False)
+    state.setdefault("tomo_recon_error", "")
+
+    # Volume rendering panel (shown while a 3-D volume is displayed)
+    state.setdefault("tomo_volume_visible", False)
+    state.setdefault("tomo_volume_panel", True)
+    state.setdefault("tomo_data_min", 0.0)
+    state.setdefault("tomo_data_max", 1.0)
+    state.colormap_items = COLORMAP_ITEMS
 
     _baseline_opacity: list[tuple[float, float, float, float]] = []
     _active_reader = None  # prevent reader from being garbage-collected
-    _tilt_image = None  # keep the tilt-series vtkImageData alive for the z-slice
+    _tilt_image = None  # keep the current projection's vtkImageData alive
+    _tilt_stack = None  # (theta, y, x) projection stack shown frame by frame
+    _play_task = None
     _data_range = (0.0, 1.0)  # raw scalar range of the loaded data
     _volume_bounds = (0.0, 1.0, 0.0, 1.0, 0.0, 1.0)  # xmin,xmax,ymin,ymax,zmin,zmax
     # Bridge between the workflow and the scene: "base" holds the loaded dataset
@@ -282,7 +308,7 @@ def create_tomo_server():
     # file-browser pick into a specific pipeline block param (see _fb_open).
     _pipeline_io: dict = {}
 
-    _DATA_TYPE_KIND = {"Volume": "volume", "Tilt Series": "tilt_series"}
+    _DATA_TYPE_KIND = {"Volume": "volume", "Projections": "tilt_series"}
 
 
     def _update_clip_planes():
@@ -312,6 +338,7 @@ def create_tomo_server():
         {"title": "Min Intensity", "value": 2},
         {"title": "Average Intensity", "value": 3},
     ]
+    state.blend_mode_items = BLEND_MODE_ITEMS
 
 
     ###########
@@ -351,8 +378,8 @@ def create_tomo_server():
         c_hi = raw_lo + hi_frac * raw_span
         c_span = c_hi - c_lo
 
-        cmap_name = state.colormap or "coolwarm"
-        nodes = COLORMAPS.get(cmap_name, COLORMAPS["coolwarm"])
+        cmap_name = state.colormap or "gray"
+        nodes = COLORMAPS.get(cmap_name, COLORMAPS[MPL_CMAP_NAMES[0]])
 
         color_tf.RemoveAllPoints()
         for frac, r, g, b in nodes:
@@ -377,6 +404,8 @@ def create_tomo_server():
         if hi <= lo:
             hi = lo + 1.0
         _data_range = (lo, hi)
+        state.tomo_data_min = float(lo)
+        state.tomo_data_max = float(hi)
 
         # Reset contrast to full range
         state.contrast_low = 0.0
@@ -445,6 +474,10 @@ def create_tomo_server():
             state.scalar_range = f"{srange[0]:.3f} – {srange[1]:.3f}"
             state.dimensions = f"{dims[0]} × {dims[1]} × {dims[2]}"
             state.loaded = True
+            state.tomo_volume_visible = True
+            state.tomo_projection_view = False
+            interactor.SetInteractorStyle(style_3d)
+            renderer.GetActiveCamera().ParallelProjectionOff()
             state.tiff_path = str(resolved)
         except Exception as exc:  # noqa: BLE001
             volume_actor.VisibilityOff()
@@ -480,6 +513,11 @@ def create_tomo_server():
         volume_actor.VisibilityOn()
         slice_actors["z"].VisibilityOff()  # hide any tilt-series projection view
         outline_actor.SetVisibility(bool(state.show_outline))
+        state.tomo_volume_visible = True
+        state.tomo_projection_view = False
+        state.tomo_playing = False
+        interactor.SetInteractorStyle(style_3d)
+        renderer.GetActiveCamera().ParallelProjectionOff()
 
         _volume_bounds = img.GetBounds()
         state.slice_x_min = 0.0
@@ -496,34 +534,67 @@ def create_tomo_server():
         state.loaded = True
         _view_update()
 
-    def _position_tilt_plane(index):
-        """Move the projection slice to z=index (clamped) inside the outline box."""
-        idx = max(0, min(int(index), int(state.tomo_projection_max or 0)))
-        tilt_slice_plane.SetOrigin(0.0, 0.0, float(idx))
+    def _projection_angle_label(idx):
+        """Rotation angle of projection ``idx`` in degrees, or '' if angles are unknown."""
+        data = _pipeline_io.get("shown") or _pipeline_io.get("result") or _pipeline_io.get("base")
+        ang = getattr(data, "ang", None)
+        if (state.tomo_stack_kind != "projection" or ang is None or _tilt_stack is None
+                or len(ang) != _tilt_stack.shape[0]):
+            return ""
+        return f"{np.rad2deg(float(ang[idx])):.2f}\u00b0"
+
+    def _show_projection_frame(index):
+        """Render projection ``index`` of the stack as a flat 2D image."""
+        nonlocal _tilt_image
+        if _tilt_stack is None:
+            return
+        idx = max(0, min(int(index), _tilt_stack.shape[0] - 1))
+        # Flip rows so row 0 is at the top (VTK's +y points up), matching the RSM frame viewer.
+        frame = np.ascontiguousarray(_tilt_stack[idx][::-1, :])
+        ny, nx = frame.shape
+        img = vtkImageData()
+        img.SetDimensions(nx, ny, 1)
+        img.GetPointData().SetScalars(numpy_support.numpy_to_vtk(frame.ravel(order="C"), deep=True))
+        _tilt_image = img  # keep alive; the mapper only holds a ref
+        slice_mappers["z"].SetInputData(img)
+        tilt_slice_plane.SetOrigin(0.0, 0.0, 0.0)
         slice_mappers["z"].Modified()
+        state.tomo_projection_angle = _projection_angle_label(idx)
 
-    def _show_tilt_series(prj, reset_index=False):
-        """Display one projection of a tilt series as a 2D image in the box.
+    def _fit_2d_camera(nx, ny):
+        """Straight-on parallel camera framing an ``nx`` x ``ny`` image."""
+        cam = renderer.GetActiveCamera()
+        cam.ParallelProjectionOn()
+        cx, cy = (nx - 1) / 2.0, (ny - 1) / 2.0
+        cam.SetFocalPoint(cx, cy, 0.0)
+        cam.SetPosition(cx, cy, float(max(nx, ny) + 10))
+        cam.SetViewUp(0.0, 1.0, 0.0)
+        win_w, win_h = render_window.GetSize()
+        aspect = (win_w / win_h) if win_h else 1.0
+        cam.SetParallelScale(max(ny / 2.0, (nx / 2.0) / aspect) * 1.05)
+        renderer.ResetCameraClippingRange()
 
-        The full ``(theta, y, x)`` stack determines the outline box framing, the
-        z-slice actor shows a single projection whose depth follows the slider.
+    def _show_tilt_series(prj, reset_index=False, kind="projection"):
+        """Display a stack as a 2D image viewer, one frame at a time.
+
+        Like the scattering-frame viewer: a straight-on parallel camera, no 3D
+        outline, and a frame bar below the view to scrub / play through frames.
+        ``kind`` is "projection" for a projection stack or "slice" for the z
+        slices of a volume.
         """
-        nonlocal _tilt_image, _volume_bounds
-        arr = np.ascontiguousarray(np.asarray(prj, dtype=np.float32))
+        nonlocal _tilt_stack, _volume_bounds
+        arr = np.asarray(prj, dtype=np.float32)
         if arr.ndim == 2:  # a single projection
             arr = arr[np.newaxis, ...]
+        new_shape = _tilt_stack is None or _tilt_stack.shape[1:] != arr.shape[1:]
+        if kind != state.tomo_stack_kind:
+            reset_index = True
+        state.tomo_stack_kind = kind
+        _tilt_stack = arr
         ntheta, ny, nx = arr.shape
-        img = vtkImageData()
-        img.SetDimensions(nx, ny, ntheta)
-        vtk_arr = numpy_support.numpy_to_vtk(arr.ravel(order="C"), deep=True)
-        img.GetPointData().SetScalars(vtk_arr)
-        _tilt_image = img  # keep alive; mappers only hold a ref
 
-        srange = img.GetScalarRange()
-        _setup_transfer_functions(srange)
-
-        outline_filter.SetInputData(img)  # box spans the whole projection stack
-        slice_mappers["z"].SetInputData(img)
+        # Contrast spans the whole stack so it stays fixed while scrubbing.
+        _setup_transfer_functions((float(arr.min()), float(arr.max())))
         img_prop = slice_actors["z"].GetProperty()
         img_prop.SetLookupTable(color_tf)
         img_prop.UseLookupTableScalarRangeOn()
@@ -531,18 +602,23 @@ def create_tomo_server():
         state.tomo_projection_max = int(ntheta - 1)
         cur = int(state.tomo_projection_index or 0)
         if reset_index or cur > ntheta - 1:
-            cur = ntheta // 2
+            cur = ntheta // 2 if kind == "slice" else 0
             state.tomo_projection_index = cur
-        _position_tilt_plane(cur)
+        _show_projection_frame(cur)
 
         volume_actor.VisibilityOff()
+        outline_actor.VisibilityOff()
         slice_actors["z"].VisibilityOn()
-        outline_actor.SetVisibility(bool(state.show_outline))
+        state.tomo_volume_visible = False
+        state.tomo_projection_view = True
+        interactor.SetInteractorStyle(style_2d)
 
-        _volume_bounds = img.GetBounds()
-        renderer.ResetCamera()
+        _volume_bounds = (0.0, nx - 1.0, 0.0, ny - 1.0, 0.0, 0.0)
+        if reset_index or new_shape or not renderer.GetActiveCamera().GetParallelProjection():
+            _fit_2d_camera(nx, ny)
 
-        state.scalar_range = f"{srange[0]:.3f} – {srange[1]:.3f}"
+        lo, hi = _data_range
+        state.scalar_range = f"{lo:.3f} – {hi:.3f}"
         state.dimensions = f"{nx} × {ny} × {ntheta}"
         state.loaded = True
         _view_update()
@@ -556,7 +632,7 @@ def create_tomo_server():
         import zarr  # optional dep; only needed for Zarr datasets
 
         group = zarr.open_group(str(root), mode="r")
-        keys = sorted(group.array_keys())
+        keys = sorted(k for k in group.array_keys() if group[k].ndim >= 2)
         if not keys:
             return np.asarray(zarr.open_array(str(root), mode="r"))
         return np.stack([np.asarray(group[k]) for k in keys], axis=0)
@@ -603,6 +679,117 @@ def create_tomo_server():
             return _read_zarr_stack(p)
         raise ValueError(f"Unsupported dataset type: {p.name}")
 
+    _ANGLE_DSETS = ("/exchange/theta", "/entry/data/rotation_angle", "/entry/sample/rotation_angle")
+    _ANGLE_NAMES = ("theta", "rotation_angle", "rotation_angles", "angles", "angle", "omega")
+
+    def _to_degrees(values, units):
+        """Angles as a float array in degrees; ``units`` mentioning 'rad' means radians."""
+        ang = np.asarray(values, dtype=float).ravel()
+        if isinstance(units, bytes):
+            units = units.decode(errors="ignore")
+        return np.rad2deg(ang) if "rad" in str(units or "").lower() else ang
+
+    def _read_embedded_angles(path, nproj):
+        """Per-projection angles (degrees) stored inside the data file, or None.
+
+        HDF5/NeXus: a known angle dataset, else any 1-D dataset named like an
+        angle with one value per projection. Zarr: an angle-named array or group
+        attribute, else an angle attribute on each projection array.
+        """
+        p = Path(path)
+        suffix = p.suffix.lower()
+        if suffix in (".h5", ".hdf5", ".nxs"):
+            import h5py
+
+            with h5py.File(str(p), "r") as f:
+                found = [d for d in _ANGLE_DSETS if d in f]
+
+                def _visit(name, obj):
+                    if (isinstance(obj, h5py.Dataset) and obj.ndim == 1
+                            and name.rsplit("/", 1)[-1].lower() in _ANGLE_NAMES):
+                        found.append(name)
+
+                f.visititems(_visit)
+                for name in found:
+                    if f[name].size == nproj:
+                        return _to_degrees(f[name][()], f[name].attrs.get("units"))
+            return None
+        if p.is_dir() or suffix == ".zarr":
+            import zarr
+
+            try:
+                group = zarr.open_group(str(p), mode="r")
+            except Exception:  # noqa: BLE001 - a bare array store has no angle metadata
+                return None
+            units = group.attrs.get("angle_units", group.attrs.get("units"))
+            for name in _ANGLE_NAMES:
+                if name in group.array_keys() and group[name].ndim == 1 and group[name].size == nproj:
+                    return _to_degrees(group[name][...], group[name].attrs.get("units", units))
+                if name in group.attrs and np.size(group.attrs[name]) == nproj:
+                    return _to_degrees(group.attrs[name], units)
+            keys = sorted(k for k in group.array_keys() if group[k].ndim >= 2)
+            if len(keys) == nproj:
+                for name in _ANGLE_NAMES:
+                    vals = [group[k].attrs.get(name) for k in keys]
+                    if all(v is not None for v in vals):
+                        return _to_degrees(vals, group[keys[0]].attrs.get("units", units))
+        return None
+
+    def _read_angles(path):
+        """Read a 1-D list of rotation angles in degrees (text/CSV, .npy, or HDF5)."""
+        p = Path(path).expanduser()
+        suffix = p.suffix.lower()
+        if suffix == ".npy":
+            ang = np.load(str(p))
+        elif suffix in (".h5", ".hdf5", ".nxs"):
+            import h5py
+
+            with h5py.File(str(p), "r") as f:
+                name = next((d for d in _ANGLE_DSETS if d in f), None)
+                if name is None:
+                    found = []
+
+                    def _visit(n, obj):
+                        if isinstance(obj, h5py.Dataset) and obj.ndim == 1:
+                            found.append(n)
+
+                    f.visititems(_visit)
+                    if not found:
+                        raise ValueError(f"No 1-D angle dataset found in {p.name}")
+                    name = found[0]
+                ang = np.asarray(f[name])
+        else:
+            ang = np.loadtxt(str(p), delimiter="," if suffix == ".csv" else None)
+        return np.asarray(ang, dtype=float).ravel()
+
+    def _resolve_angles(params, nproj):
+        """Rotation angles (degrees) and their source, in priority order.
+
+        1. angles stored in the data file itself, 2. the Rotation Angles file,
+        3. evenly spaced Start/End angles. Returns ``(None, reason)`` if unset.
+        """
+        file_ang = _pipeline_io.get("file_angles")
+        if file_ang is not None and file_ang.size == nproj:
+            return file_ang, "data file"
+        angles_path = params.get("angles_path")
+        if angles_path:
+            try:
+                ang_deg = _read_angles(angles_path)
+            except Exception as exc:  # noqa: BLE001
+                return None, f"could not read angle file ({exc})"
+            if ang_deg.size != nproj:
+                return None, f"angle file has {ang_deg.size} angles for {nproj} projections"
+            return ang_deg, "angle file"
+        try:
+            start = float(params.get("ang_start"))
+            end = float(params.get("ang_end"))
+        except (TypeError, ValueError):
+            return None, "not set"
+        if start == end:
+            return None, "not set"
+        # Endpoint-inclusive, matching tomopy.angles.
+        return np.linspace(start, end, nproj), "start/end angles"
+
     def load_data(path_str, kind="tilt_series"):
         """Load a dataset into the *base* TomoData and display it.
 
@@ -618,6 +805,12 @@ def create_tomo_server():
             arr = _read_array(resolved)
         except Exception as exc:  # noqa: BLE001
             return
+        _pipeline_io["file_angles"] = None
+        if kind == "tilt_series" and np.ndim(arr) == 3:
+            try:
+                _pipeline_io["file_angles"] = _read_embedded_angles(resolved, np.shape(arr)[0])
+            except Exception:  # noqa: BLE001 - fall back to the other angle sources
+                pass
         data = tomo_pipeline.TomoData(kind=kind)
         data = data.with_(recon=arr) if kind == "volume" else data.with_(prj=arr)
         _pipeline_io["base"] = data
@@ -854,6 +1047,7 @@ def create_tomo_server():
             state.opacity_points = [dict(p) for p in pts]
 
     ctrl.set_opacity_preset = set_opacity_preset
+    state.opacity_preset_items = list(_OPACITY_PRESETS)
 
 
     ##########################
@@ -876,7 +1070,7 @@ def create_tomo_server():
     def _on_outline(show_outline, **_kw):
         # Only show the outline once data is loaded; otherwise outline_filter has
         # no input and VTK's demand-driven pipeline errors on every render.
-        outline_actor.SetVisibility(bool(show_outline) and bool(state.loaded))
+        outline_actor.SetVisibility(bool(show_outline) and bool(state.loaded) and not state.tomo_projection_view)
         _view_update()
 
     @state.change("slice_x_min", "slice_x_max",
@@ -932,10 +1126,53 @@ def create_tomo_server():
 
     @state.change("tomo_projection_index")
     def _on_projection_index(tomo_projection_index, **_kw):
-        if not slice_actors["z"].GetVisibility():
+        if not state.tomo_projection_view:
             return
-        _position_tilt_plane(tomo_projection_index)
+        _show_projection_frame(tomo_projection_index)
         _view_update()
+
+    async def _play_loop():
+        """Advance the projection slider at 10 fps, looping back to 0 at the end."""
+        nonlocal _play_task
+        try:
+            while state.tomo_playing and state.tomo_projection_view:
+                nmax = int(state.tomo_projection_max or 0)
+                if nmax <= 0:
+                    break
+                cur = int(state.tomo_projection_index or 0)
+                with state:
+                    state.tomo_projection_index = cur + 1 if cur < nmax else 0
+                await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            _play_task = None
+            with state:
+                state.tomo_playing = False
+
+    def _stop_play():
+        nonlocal _play_task
+        state.tomo_playing = False
+        if _play_task is not None:
+            _play_task.cancel()
+            _play_task = None
+
+    @ctrl.set("tomo_toggle_play")
+    def tomo_toggle_play():
+        nonlocal _play_task
+        if state.tomo_playing:
+            _stop_play()
+            return
+        state.tomo_playing = True
+        _play_task = asyncio.get_event_loop().create_task(_play_loop())
+
+    @ctrl.set("tomo_step_projection")
+    def tomo_step_projection(delta):
+        _stop_play()
+        nmax = int(state.tomo_projection_max or 0)
+        if nmax <= 0:
+            return
+        state.tomo_projection_index = (int(state.tomo_projection_index or 0) + int(delta)) % (nmax + 1)
 
 
     def _fb_open(target, mode="file"):
@@ -956,33 +1193,85 @@ def create_tomo_server():
         return
 
     @ctrl.set("tomo_run_pipeline")
-    def tomo_run_pipeline():
-        """Run the pipeline on the loaded data and display the result."""
+    def tomo_run_pipeline(include_recon=False):
+        """Run the pipeline on the loaded data and display the result.
+
+        Auto-runs stop before Reconstruct; the Run Reconstruction button sets
+        ``include_recon`` to run it. Returns an error message, or None on success.
+        """
         base = _pipeline_io.get("base")
         if base is None:
-            return
+            return "No data loaded."
+        steps: dict = {}
+        _pipeline_io["steps"] = steps
         try:
             result = tomo_pipeline.run_pipeline(
                 base,
                 list(state.pipeline),
+                stop_at_recon=not include_recon,
+                on_step=lambda block, data: steps.__setitem__(block["id"], data),
             )
-        except ModuleNotFoundError:
-            return
         except Exception as exc:  # noqa: BLE001
-            return
+            return str(exc)
         _pipeline_io["result"] = result
-        # A reconstructed volume is shown as a 3D volume;
-        # a tilt series stays a projection stack scrubbed via the slider
-        is_tilt = _pipeline_io.get("loaded_kind") == "tilt_series"
         try:
-            if result.recon is not None:
-                _show_numpy_volume(np.asarray(result.recon))
-            elif result.prj is not None and is_tilt:
-                _show_tilt_series(np.asarray(result.prj))
-            elif result.prj is not None:
-                _show_numpy_volume(np.asarray(result.prj))
+            _display_data(steps.get(state.selected_op_id, result))
         except Exception as exc:  # noqa: BLE001
+            return f"Could not display result: {exc}"
+
+    def _display_data(data, force=True):
+        """Show a TomoData: a reconstructed volume in 3D, projections in the 2D viewer."""
+        if not force and data is _pipeline_io.get("shown"):
             return
+        _pipeline_io["shown"] = data
+        is_tilt = _pipeline_io.get("loaded_kind") == "tilt_series"
+        state.tomo_has_volume = data.recon is not None
+        if data.recon is not None and state.tomo_volume_mode == "slices":
+            _show_tilt_series(np.asarray(data.recon), kind="slice")
+        elif data.recon is not None:
+            _show_numpy_volume(np.asarray(data.recon))
+        elif data.prj is not None and is_tilt:
+            _show_tilt_series(np.asarray(data.prj))
+        elif data.prj is not None:
+            _show_numpy_volume(np.asarray(data.prj))
+
+    @state.change("tomo_volume_mode")
+    def _on_volume_mode(**_kw):
+        data = _pipeline_io.get("shown")
+        if data is None or data.recon is None:
+            return
+        _stop_play()
+        try:
+            _display_data(data)
+        except Exception:  # noqa: BLE001
+            return
+
+    @state.change("selected_op_id")
+    def _show_selected_step(selected_op_id, **_kw):
+        """Show the data as it stands after the clicked pipeline block."""
+        steps = _pipeline_io.get("steps") or {}
+        data = steps.get(selected_op_id, _pipeline_io.get("result"))
+        if data is None:
+            return
+        try:
+            _display_data(data, force=False)
+        except Exception:  # noqa: BLE001
+            return
+
+    def _clear_scene():
+        """Drop the loaded data and hide everything (e.g. the Data block was removed)."""
+        for key in ("base", "result", "steps", "shown", "loaded_path", "loaded_kind", "loaded_angles", "file_angles"):
+            _pipeline_io.pop(key, None)
+        state.tomo_angle_source = ""
+        _stop_play()
+        volume_actor.VisibilityOff()
+        outline_actor.VisibilityOff()
+        slice_actors["z"].VisibilityOff()
+        state.tomo_volume_visible = False
+        state.tomo_projection_view = False
+        state.tomo_has_volume = False
+        state.loaded = False
+        _view_update()
 
     def _maybe_reload_base():
         """Reload the base dataset when the Open Data block's path/type changes.
@@ -992,24 +1281,63 @@ def create_tomo_server():
         the file with the matching kind.
         """
         block = next((b for b in state.pipeline if b.get("op") == "open_data"), None)
-        if block is None:
-            return
-        path = block["params"].get("path")
+        path = block["params"].get("path") if block else None
         if not path:
+            if _pipeline_io.get("base") is not None:
+                _clear_scene()
             return
         kind = _DATA_TYPE_KIND.get(block["params"].get("data_type"), "tilt_series")
-        if (_pipeline_io.get("loaded_path") == path
-                and _pipeline_io.get("loaded_kind") == kind):
+        if (_pipeline_io.get("loaded_path") != path
+                or _pipeline_io.get("loaded_kind") != kind):
+            _pipeline_io["loaded_path"] = path
+            _pipeline_io["loaded_kind"] = kind
+            _pipeline_io.pop("loaded_angles", None)
+            load_data(path, kind=kind)
+
+        # Angles are applied separately so editing them doesn't re-read the dataset.
+        base = _pipeline_io.get("base")
+        if base is None or kind != "tilt_series" or base.prj is None:
+            state.tomo_angle_source = ""
             return
-        _pipeline_io["loaded_path"] = path
-        _pipeline_io["loaded_kind"] = kind
-        load_data(path, kind=kind)
+        p = block["params"]
+        angle_key = (p.get("angles_path", ""), p.get("ang_start", ""), p.get("ang_end", ""))
+        if _pipeline_io.get("loaded_angles") == angle_key:
+            return
+        _pipeline_io["loaded_angles"] = angle_key
+        ang_deg, source = _resolve_angles(p, np.asarray(base.prj).shape[0])
+        if ang_deg is None:
+            state.tomo_angle_source = f"Rotation angles: {source}"
+        else:
+            state.tomo_angle_source = (
+                f"Rotation angles from {source}: {ang_deg.size} values, "
+                f"{ang_deg.min():.2f}\u00b0 to {ang_deg.max():.2f}\u00b0"
+            )
+        _pipeline_io["base"] = base.with_(
+            ang=None if ang_deg is None else np.deg2rad(ang_deg)
+        )
 
     @state.change("pipeline")
     def _auto_run_pipeline(**_kw):
+        state.tomo_recon_error = ""
         _maybe_reload_base()
         if _pipeline_io.get("base") is not None:
             tomo_run_pipeline()
+
+    @server.trigger("tomo_reconstruct")
+    async def tomo_reconstruct():
+        """Run the whole pipeline including Reconstruct, using the loaded data and angles."""
+        if not any(b.get("op") == "recon" and b.get("enabled", True) for b in state.pipeline):
+            state.tomo_recon_error = "The Reconstruct block is disabled."
+            return
+        state.tomo_recon_error = ""
+        state.tomo_recon_running = True
+        state.flush()
+        # Yield once so the button spinner paints before the blocking reconstruction.
+        await asyncio.sleep(0)
+        try:
+            state.tomo_recon_error = tomo_run_pipeline(include_recon=True) or ""
+        finally:
+            state.tomo_recon_running = False
 
 
     ######
@@ -1051,10 +1379,19 @@ def create_tomo_server():
                                             )
                             continue
                         for op in ops:
-                            v3.VListItem(title=op["label"], click=_menu_click(op))
+                            v3.VListItem(
+                                title=op["label"],
+                                click=_menu_click(op),
+                                **tomo_ui.viz_item_props(op),
+                            )
 
         with layout.drawer as drawer:
             drawer.width = 360
+            # Float over the view (no scrim, no click-outside close) instead of pushing it aside.
+            drawer.permanent = False
+            drawer.temporary = True
+            drawer.persistent = True
+            drawer.scrim = False
             with html.Div(classes="d-flex flex-column fill-height", style="height:100%;"):
                 # Pipeline
                 with v3.VCard(
@@ -1089,9 +1426,10 @@ def create_tomo_server():
                     with html.Div(style="overflow:auto; padding:0 12px 12px;"):
                         tomo_ui.build_properties_panel(ctx)
 
-        # main 3D view area
+        # main 3D view area; side panels and the frame bar float over it so
+        # opening/closing/resizing them never resizes the view.
         with layout.content:
-            with v3.VContainer(fluid=True, classes="pa-0 fill-height"):
+            with v3.VContainer(fluid=True, classes="pa-0 fill-height", style="position:relative;"):
                 view = vtk_widgets.VtkRemoteView(
                     render_window,
                     ref="view",
@@ -1100,6 +1438,98 @@ def create_tomo_server():
                 )
                 ctrl.view_update = view.update
                 ctrl.view_reset_camera = view.reset_camera
+                with v3.VBtnToggle(
+                    v_show="tomo_has_volume",
+                    v_model=("tomo_volume_mode",),
+                    mandatory=True,
+                    density="compact",
+                    variant="outlined",
+                    divided=True,
+                    color="primary",
+                    rounded="lg",
+                    classes="bg-surface",
+                    style="position:absolute; top:12px; left:50%; transform:translateX(-50%); z-index:5;",
+                ):
+                    v3.VBtn("3D", value="3d", prepend_icon="mdi-cube-outline")
+                    v3.VBtn("Z Slices", value="slices", prepend_icon="mdi-layers-outline")
+                v3.VBtn(
+                    v_show="(tomo_volume_visible || tomo_projection_view) && !tomo_volume_panel",
+                    icon="mdi-tune-vertical",
+                    color="primary",
+                    title="Display settings",
+                    click="tomo_volume_panel = true",
+                    style="position:absolute; top:12px; right:12px; z-index:5;",
+                )
+
+                # Projection frame bar (like the scattering-frame viewer)
+                with v3.VSheet(
+                    # v_if, not v_show: the d-flex class's display:flex !important defeats v-show.
+                    v_if="tomo_projection_view && tomo_projection_max > 0",
+                    rounded="lg",
+                    elevation=4,
+                    classes="d-flex align-center ga-2 px-3 py-2",
+                    style=(
+                        "`position:absolute; bottom:12px; z-index:5; min-width:420px;"
+                        " left:${main_drawer ? 372 : 12}px;"
+                        " right:${tomo_volume_panel ? 340 : 12}px;`",
+                    ),
+                ):
+                    v3.VBtn(
+                        icon="mdi-skip-previous", size="small", variant="tonal",
+                        title="Previous frame",
+                        click=(ctrl.tomo_step_projection, "[-1]"),
+                    )
+                    v3.VBtn(
+                        icon=("tomo_playing ? 'mdi-stop' : 'mdi-play'",), size="small", variant="tonal",
+                        title="Play / Stop (10 fps, loops)",
+                        click=ctrl.tomo_toggle_play,
+                    )
+                    v3.VBtn(
+                        icon="mdi-skip-next", size="small", variant="tonal",
+                        title="Next frame",
+                        click=(ctrl.tomo_step_projection, "[1]"),
+                    )
+                    v3.VSlider(
+                        v_model=("tomo_projection_index",),
+                        min=0,
+                        max=("tomo_projection_max",),
+                        step=1,
+                        density="compact",
+                        hide_details=True,
+                        color="primary",
+                        classes="mx-2",
+                    )
+                    html.Span(
+                        "{{ tomo_stack_kind === 'slice' ? 'z = ' : '' }}"
+                        "{{ tomo_projection_index }} / {{ tomo_projection_max }}"
+                        "{{ tomo_projection_angle ? '  (' + tomo_projection_angle + ')' : '' }}",
+                        classes="text-body-2",
+                        style="min-width:150px; text-align:right; font-variant-numeric:tabular-nums; white-space:pre;",
+                    )
+
+                # Display controls floating on the right of the view
+                with v3.VCard(
+                    v_if="(tomo_volume_visible || tomo_projection_view) && tomo_volume_panel",
+                    rounded="lg",
+                    elevation=6,
+                    classes="d-flex flex-column",
+                    style="position:absolute; top:8px; right:8px; bottom:8px; width:320px; z-index:6;",
+                ):
+                    with html.Div(classes="d-flex align-center px-3 pt-2"):
+                        v3.VCardTitle(
+                            "{{ tomo_volume_visible ? 'Volume Rendering' : "
+                            "(tomo_stack_kind === 'slice' ? 'Slice Display' : 'Projection Display') }}",
+                            classes="text-subtitle-1 font-weight-medium pa-0",
+                        )
+                        v3.VSpacer()
+                        v3.VBtn(
+                            icon="mdi-close",
+                            size="small",
+                            variant="text",
+                            click="tomo_volume_panel = false",
+                        )
+                    with html.Div(style="overflow-y:auto; padding:4px 12px 12px;"):
+                        tomo_ui.build_volume_controls(ctx)
 
         # file browser dialog
         with v3.VDialog(
@@ -1213,16 +1643,16 @@ def create_tomo_server():
                         color="primary",
                         variant="tonal",
                         disabled=("data_type_loading !== ''",),
-                        click="data_type_loading = 'Tilt Series'; trigger('tomo_choose_data_type', ['Tilt Series'])",
+                        click="data_type_loading = 'Projections'; trigger('tomo_choose_data_type', ['Projections'])",
                         rounded="lg",
                     ):
                         v3.VProgressCircular(
-                            v_if="data_type_loading === 'Tilt Series'",
+                            v_if="data_type_loading === 'Projections'",
                             indeterminate=True,
                             size=20,
                             width=2,
                         )
-                        html.Span("Tilt Series", v_else=True)
+                        html.Span("Projections", v_else=True)
 
         # Manual Image Alignment dialog 
         with v3.VDialog(v_model=("align_man_dialog",), max_width=1000):

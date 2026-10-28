@@ -8,7 +8,9 @@ the UI binds to.
 *UI + reactive pipeline state* layer:
 
   * ``pipeline``        -- ordered list of block dicts
-                           ``{id, op, label, params, enabled}``
+                           ``{id, op, label, params, enabled[, parent]}``;
+                           Visualization blocks carry ``parent`` (their
+                           Reconstruct block's id) and follow it in the list
   * ``selected_op_id``  -- id of the block shown in Properties
   * ``selected_op_*``   -- flattened view of the selected block for the editor
   * ``menu_open``       -- open header dropdown ('' = none)
@@ -94,6 +96,47 @@ class TomographyFeature(VoxelFeature):
                     return i, b
             return -1, None
 
+        def _groups(blocks):
+            """Split the flat list into ``[parent, *substeps]`` groups (orphans dropped)."""
+            groups = []
+            for b in blocks:
+                parent = b.get("parent")
+                if not parent:
+                    groups.append([b])
+                elif groups and groups[-1][0]["id"] == parent:
+                    groups[-1].append(b)
+            return groups
+
+        def _flatten(groups):
+            return [b for g in groups for b in g]
+
+        def _target_recon(blocks):
+            """Reconstruct block new substeps attach to: the selected one, else the last."""
+            _, sel = _find(blocks, state.selected_op_id)
+            if sel is not None:
+                rid = sel.get("parent") or (sel["id"] if sel["op"] == "recon" else None)
+                if rid:
+                    return rid
+            recons = [b["id"] for b in blocks if b["op"] == "recon"]
+            return recons[-1] if recons else None
+
+        @state.change("pipeline")
+        def _update_pipeline_rows(pipeline, **_kw):
+            """Numbered rows for the Pipeline list: steps 1, 2, ... and substeps 3.1, 3.2, ..."""
+            rows = []
+            for gi, group in enumerate(_groups(pipeline or []), start=1):
+                for si, b in enumerate(group):
+                    rows.append({
+                        "id": b["id"],
+                        "label": b["label"],
+                        "enabled": b.get("enabled", True),
+                        "num": f"{gi}.{si}" if si else f"{gi}",
+                        "child": bool(si),
+                    })
+            state.pipeline_rows = rows
+
+        state.setdefault("pipeline_rows", [])
+
         def _recompute_ang_inc(block) -> None:
             """Derive angle increment from the image/angle range."""
             p = block["params"]
@@ -117,17 +160,21 @@ class TomographyFeature(VoxelFeature):
                 state.selected_op_params = []
                 state.tomo_is_open_data = False
                 state.tomo_is_tilt_series = False
+                state.tomo_is_recon = False
                 return
             spec = tomo_ui.TOMO_OPS[block["op"]]
             is_crop = block["op"] == "crop"
             is_open = block["op"] == "open_data"
             state.tomo_is_open_data = is_open
+            state.tomo_is_recon = block["op"] == "recon"
             state.tomo_is_tilt_series = (
-                is_open and block["params"].get("data_type") == "Tilt Series"
+                is_open and block["params"].get("data_type") == "Projections"
             )
             state.selected_op_label = block["label"]
             params = []
             for p in spec["params"]:
+                if not tomo_ui.param_visible(p, block["params"]):
+                    continue
                 entry = {
                     "name": p["name"],
                     "label": p["label"],
@@ -177,7 +224,18 @@ class TomographyFeature(VoxelFeature):
                 _recompute_ang_inc(block)
             if params:
                 block["params"] = {**block["params"], **params} # Merge user-provided params with default ones
-            state.pipeline = state.pipeline + [block]
+            if op_id in tomo_ui.VISUALIZATION_OP_IDS:
+                # Visualization ops configure how a reconstruction is shown, so they
+                # live as substeps under a Reconstruct block.
+                rid = _target_recon(state.pipeline)
+                if rid is None:
+                    return
+                block["parent"] = rid
+                groups = _groups(state.pipeline)
+                next(g for g in groups if g[0]["id"] == rid).append(block)
+                state.pipeline = _flatten(groups)
+            else:
+                state.pipeline = state.pipeline + [block]
             state.selected_op_id = block["id"]
             state.menu_open = ""
             state.open_tab = "properties"
@@ -185,8 +243,11 @@ class TomographyFeature(VoxelFeature):
 
         @ctrl.set("tomo_remove_op")
         def tomo_remove_op(op_id):
-            state.pipeline = [b for b in state.pipeline if b["id"] != op_id]
-            if state.selected_op_id == op_id:
+            # Removing a Reconstruct block also removes its visualization substeps.
+            state.pipeline = [
+                b for b in state.pipeline if b["id"] != op_id and b.get("parent") != op_id
+            ]
+            if not any(b["id"] == state.selected_op_id for b in state.pipeline):
                 state.selected_op_id = state.pipeline[-1]["id"] if state.pipeline else None
             _sync_selected_params()
 
@@ -200,13 +261,25 @@ class TomographyFeature(VoxelFeature):
 
         @ctrl.set("tomo_move_op")
         def tomo_move_op(op_id, delta):
-            blocks = list(state.pipeline)
-            i, _ = _find(blocks, op_id)
-            j = i + int(delta)
-            if i < 0 or j < 0 or j >= len(blocks):
+            """Move a step past its neighbour; a step moves with its substeps, and a
+            substep only moves among its siblings."""
+            groups = _groups(state.pipeline)
+            delta = int(delta)
+            for gi, group in enumerate(groups):
+                if group[0]["id"] == op_id:
+                    gj = gi + delta
+                    if 0 <= gj < len(groups):
+                        groups[gi], groups[gj] = groups[gj], groups[gi]
+                    break
+                si = next((k for k, b in enumerate(group) if b["id"] == op_id), -1)
+                if si > 0:
+                    sj = si + delta
+                    if 1 <= sj < len(group):
+                        group[si], group[sj] = group[sj], group[si]
+                    break
+            else:
                 return
-            blocks[i], blocks[j] = blocks[j], blocks[i]
-            state.pipeline = blocks
+            state.pipeline = _flatten(groups)
 
         @ctrl.set("tomo_set_param")
         def tomo_set_param(op_id, name, value):

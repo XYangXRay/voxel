@@ -116,6 +116,7 @@ from voxel.ui.assets import (
 # into the exact same shell.
 from voxel.features.base import FeatureContext
 from voxel.features.rsm.feature import RSMFeature
+from voxel.app.assistant import ChatAssistant, build_chat_panel
 
 
 def create_server():
@@ -3501,6 +3502,52 @@ def create_server():
     feature = RSMFeature()
     ctx = FeatureContext(server=server, state=state, ctrl=ctrl, fb_open=_fb_open)
 
+    # ---- LLM chat assistant ----------------------------------------------
+    def _chat_set_layer(key, visible):
+        _apply_layer_visibility(key, visible)
+        _sync_layer_visible(key, visible)
+        if current_volume is not None:
+            update_slices()
+        else:
+            render_window.Render()
+            if remote_view is not None:
+                remote_view.update()
+
+    def _pipeline_summary():
+        return {
+            "data_loaded": current_df is not None,
+            "n_frames": len(current_frames) if current_frames else 0,
+            "frame_shape": list(np.shape(current_frames[0])) if current_frames else None,
+            "rsm_built": current_builder is not None,
+            "regridded": regrid_volume is not None,
+            "volume_shown": current_volume is not None,
+            "volume_dims": state.volume_dims,
+            "scalar_range": state.scalar_range,
+            "task_running": current_task is not None and not current_task.done(),
+        }
+
+    assistant = ChatAssistant(
+        state,
+        actions={
+            "load_data": lambda: _track(_do_load_data()),
+            "build_rsm": lambda: _track(_do_build_rsm()),
+            "regrid": lambda: _track(_do_regrid()),
+            "view_intensity": view_intensity,
+            "crop_from_roi": crop_from_roi,
+            "view_rsm": view_rsm,
+            "refresh_rendering": refresh_rendering,
+            "navigate_to_volume": navigate_to_volume,
+            "update_slices": update_slices,
+            "export_vtr": export_vtr,
+            "export_tiff": export_tiff,
+            "export_npz": export_npz,
+            "stop_task": stop_task,
+            "set_layer_visibility": _chat_set_layer,
+        },
+        summary=_pipeline_summary,
+        browse_root=browse_root,
+    )
+
     with DivLayout(server) as layout:
         # NOTE: VtkRemoteView is instantiated later, inside the right-hand 3D
         # view panel (which has a defined non-zero size). Do NOT create a
@@ -3589,6 +3636,16 @@ def create_server():
                     "Data Processing, Reconstruction, and Visualisation for 3D Reciprocal Space Maps and Tomography.",
                     style="margin:0; font-size:0.9rem; color:#666;",
                 )
+            html.Button(
+                "\U0001F4AC Assistant",
+                click="chat_open = !chat_open",
+                title="Chat with the LLM assistant",
+                style=(
+                    "`margin-left:auto; padding:6px 14px; cursor:pointer; font-size:0.95rem; "
+                    "border:1px solid #a0b8d4; border-radius:6px; "
+                    "background:${chat_open ? '#d4e4fa' : '#ffffff'};`",
+                ),
+            )
             # with html.Div(  # right-aligned view selector buttons
             #     style=(
             #         "margin-left:auto; display:flex; align-items:center; gap:4px; "
@@ -3791,6 +3848,7 @@ def create_server():
                                 "border:1px solid #44444a; border-radius:4px;"
                             ),
                         )
+                    build_chat_panel(assistant)
                 # Frame slider: visible after "View Intensity" so the user can
                 # scrub through the loaded frame range one frame at a time.
                 with html.Div(

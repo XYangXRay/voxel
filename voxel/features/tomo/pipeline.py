@@ -130,8 +130,9 @@ def _require_working(data: TomoData) -> np.ndarray:
 def _require_ang(data: TomoData) -> np.ndarray:
     if data.ang is None:
         raise ValueError(
-            "Projection angles are not set. Add 'Set Tilt Angles' (or load angle "
-            "metadata) before alignment / center finding / reconstruction."
+            "Projection angles are not set. Add 'Set Tilt Angles' (or select a "
+            "Rotation Angles file in the Data block) before alignment / center "
+            "finding / reconstruction."
         )
     return np.asarray(data.ang)
 
@@ -378,35 +379,48 @@ def op_find_center_vo(data: TomoData, params: dict) -> TomoData:
     return data.with_(center=center)
 
 
+RECON_ALGS = {
+    "Fourier Grid": "gridrec",
+    "Filtered Back-Projection": "fbp",
+    "Algebraic (ART)": "art",
+    "Simultaneous Iterative (SIRT)": "sirt",
+    "Maximum-Likelihood Expectation Maximization (MLEM)": "mlem",
+    "Total Variation (TV)": "tv",
+}
+
+
 def op_recon(data: TomoData, params: dict) -> TomoData:
     """Reconstruct a volume from projections (tomopy.recon.algorithm.recon).
 
-    ``filter_name`` applies to gridrec/fbp; ``num_iter`` to iterative algorithms.
-    Both are forwarded and TomoPy ignores the irrelevant one. Center defaults to
-    the dataset's found center, then the image midpoint.
+    Only the keyword arguments the chosen algorithm uses are forwarded:
+    gridrec takes a filter (plus cutoff / Butterworth order); fbp only center
+    and grid (TomoPy's CPU FBP ignores filters); art/sirt/mlem take iterations;
+    tv takes iterations and a regularization parameter. Center defaults to the
+    dataset's found center, then the image midpoint.
     """
     prj = _require_prj(data)
     ang = _require_ang(data)
 
-    algs = {
-        "Fourier Grid": "gridrec",
-        "Filtered Back-Projection": "fbp",
-        "Algebraic (ART)": "art",
-        "Simultaneous Iterative (SIRT)": "sirt",
-        "Maximum-Likelihood Expectation Maximization (MLEM)": "mlem",
-        "Total Variation (TV)": "tv",
-    }
-    algorithm = algs.get(_s(params, "algorithm", "Fourier Grid")) or "gridrec"
+    algorithm = RECON_ALGS.get(_s(params, "algorithm", "Fourier Grid"), "gridrec")
     center = _f(params, "center", None)
     if center is None:
         center = data.center if data.center is not None else prj.shape[2] / 2.0
 
     kwargs: dict = {"algorithm": algorithm, "center": center}
-    if algorithm in ("gridrec", "fbp"):
-        filt = _s(params, "filter_name", "shepp") or "shepp"
-        kwargs["filter_name"] = filt
-    else:
-        kwargs["num_iter"] = _i(params, "num_iter", 1) or 1
+    if algorithm == "gridrec":
+        kwargs["filter_name"] = _s(params, "filter_name", "shepp") or "shepp"
+        kwargs["filter_par"] = np.array(
+            [_f(params, "filter_cutoff", 0.5), _i(params, "filter_order", 8)],
+            dtype="float32",
+        )
+    elif algorithm != "fbp":
+        kwargs["num_iter"] = max(1, _i(params, "num_iter", 10) or 1)
+        if algorithm == "tv":
+            kwargs["reg_par"] = _f(params, "reg_par", 1.0)
+    for key in ("num_gridx", "num_gridy"):
+        n = _i(params, key, None)
+        if n:
+            kwargs[key] = n
 
     vol = tomopy.recon(prj, ang, **kwargs)
     return data.with_(recon=vol, center=float(center))
@@ -527,28 +541,34 @@ def apply_op(data: TomoData, op_id: str, params: dict) -> TomoData:
 def run_pipeline(
     data: TomoData,
     blocks: list,
+    stop_at_recon: bool = False,
+    on_step: Optional[Callable[[dict, TomoData], None]] = None,
 ) -> TomoData:
     """Run the enabled numeric blocks top-to-bottom, threading ``data``.
 
     ``blocks`` are the pipeline block dicts ``{id, op, label, params, enabled}``
     from the UI. Blocks that are disabled, or whose ``op`` is not a numeric
-    transform, are skipped.
+    transform, are skipped. With ``stop_at_recon`` the run ends before the first
+    enabled Reconstruct block. ``on_step(block, data)`` is called with the data
+    as it stands after every block the run reaches (skipped blocks included).
     """
     def _log(msg: str) -> None:
         pass
 
     for block in blocks:
-        if not block.get("enabled", True):
-            continue
         op_id = block.get("op", "")
-        if op_id not in OP_FUNCS:
-            continue
-        label = block.get("label", op_id)
-        _log(f"Running: {label}\u2026")
-        try:
-            data = apply_op(data, op_id, block.get("params", {}))
-        except Exception as exc:  # noqa: BLE001 - surface to UI, then re-raise
-            _log(f"Error in '{label}': {exc}")
-            raise
+        enabled = block.get("enabled", True)
+        if enabled and stop_at_recon and op_id == "recon":
+            break
+        if enabled and op_id in OP_FUNCS:
+            label = block.get("label", op_id)
+            _log(f"Running: {label}\u2026")
+            try:
+                data = apply_op(data, op_id, block.get("params", {}))
+            except Exception as exc:  # noqa: BLE001 - surface to UI, then re-raise
+                _log(f"Error in '{label}': {exc}")
+                raise
+        if on_step is not None:
+            on_step(block, data)
     _log("Pipeline complete.")
     return data
