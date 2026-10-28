@@ -181,6 +181,13 @@ def create_server():
     state.setdefault("detector_axes", "x+")
     state.setdefault("fuzzy_gridder", False)
     state.setdefault("width_fuzzy", 0.00) # range from 0 to 999999999
+    # Intensity corrections applied per pixel during Build.
+    state.setdefault("polarization_enabled", False)
+    state.setdefault("polarization_fraction", 0.99)
+    state.setdefault("lorentz_mode", "none")
+    state.setdefault("lorentz_axis", "z")
+    # Symmetry fill of the unmeasured half of reciprocal space during Regrid.
+    state.setdefault("symmetry_fill", "none")
 
     # View tab
     state.setdefault("log_view", True)
@@ -1964,6 +1971,7 @@ def create_server():
         detector_axes = _parse_axes_list(getattr(state, "detector_axes", ""))
         ub_includes_2pi = bool(getattr(state, "ub_includes_2pi", True))
         center_is_one_based = bool(getattr(state, "one_based_center", False))
+        corrections = rsm_pipeline._corrections_from_state(state)
 
         loop = asyncio.get_event_loop()
         try:
@@ -1981,6 +1989,7 @@ def create_server():
                 ub_includes_2pi,
                 center_is_one_based,
                 build_cb,
+                corrections,
             )
             _set_status("RSM map built. Ready to regrid.")
             _stop_progress(success=True)

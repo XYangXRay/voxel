@@ -266,9 +266,18 @@ def _apply_setup_overrides(state, set_status, setup):
     except (TypeError, ValueError) as exc:
         set_status(f"Setup override skipped: {exc}")
 
+def _corrections_from_state(state) -> dict:
+    """Polarization / Lorentz builder kwargs from the Build-tab fields."""
+    pol = None
+    if bool(getattr(state, "polarization_enabled", False)):
+        pol = min(1.0, max(0.0, _float(getattr(state, "polarization_fraction", 0.99), 0.99)))
+    lorentz = (_ensure_path(getattr(state, "lorentz_mode", "none")) or "none").lower()
+    axis = (_ensure_path(getattr(state, "lorentz_axis", "z")) or "z").lower()
+    return {"polarization": pol, "lorentz": lorentz, "lorentz_axis": axis}
+
 def _compute_builder(setup, ub, df, sample_axes, detector_axes,
                      ub_includes_2pi, center_is_one_based,
-                     progress_callback=None):
+                     progress_callback=None, corrections=None):
     builder = RSMBuilder(
         setup,
         ub,
@@ -277,6 +286,7 @@ def _compute_builder(setup, ub, df, sample_axes, detector_axes,
         detector_axes=detector_axes or None,
         ub_includes_2pi=ub_includes_2pi,
         center_is_one_based=center_is_one_based,
+        **(corrections or {}),
     )
     builder.compute_full(verbose=False, progress_callback=progress_callback)
     return builder
@@ -293,6 +303,7 @@ def _regrid_volume(state, builder, grid_shape, progress_callback=None):
         # into one giant array, which can need gigabytes of RAM and fail to
         # allocate for large scans.
         stream=True,
+        symmetry=(_ensure_path(getattr(state, "symmetry_fill", "none")) or "none").lower(),
     )
     width = _float(getattr(state, "width_fuzzy", 0.0), 0.0)
     if fuzzy and width > 0:

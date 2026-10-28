@@ -55,6 +55,11 @@ PARAMS: dict[str, tuple[type, str]] = {
     "normalize": (str, "Regrid normalization: 'mean' or 'sum'"),
     "fuzzy_gridder": (bool, "Use the fuzzy gridder"),
     "width_fuzzy": (float, "Fuzzy gridder width"),
+    "polarization_enabled": (bool, "Apply polarization correction during build_rsm"),
+    "polarization_fraction": (float, "Horizontal polarization fraction (0-1), e.g. 0.99 for synchrotron"),
+    "lorentz_mode": (str, "Lorentz correction during build_rsm: 'none', 'rotation' (1/|e.(s0 x s1)|) or 'sin2theta'"),
+    "lorentz_axis": (str, "Lab rotation/scan axis for rotation Lorentz: 'z' (vertical), 'x' or 'y'"),
+    "symmetry_fill": (str, "Full-space fill during regrid when beam center is at the ROI edge: 'none', 'mirror_y' (Qy->-Qy) or 'friedel' (Q->-Q)"),
     # View
     "log_view": (bool, "Display log1p of intensity"),
     "rendering": (str, "Volume rendering: 'attenuated_mip', 'mip' or 'translucent'"),

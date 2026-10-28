@@ -227,8 +227,9 @@ def _adjust_setup_for_crop(setup, crop_window: Tuple[Tuple[int, int], Tuple[int,
     # y_min, new detector size = crop height/width). The beam center thus stays
     # over the same physical pixel of the (now cropped) intensity map.
     (r0, r1), (c0, c1) = crop_window
-    setup.xcenter = max(0, int(setup.xcenter) - c0)
-    setup.ycenter = max(0, int(setup.ycenter) - r0)
+    # Not clamped: the beam center may legitimately fall on/outside the ROI edge.
+    setup.xcenter = int(setup.xcenter) - c0
+    setup.ycenter = int(setup.ycenter) - r0
     setup.xpixels = max(1, int(c1 - c0))
     setup.ypixels = max(1, int(r1 - r0))
 

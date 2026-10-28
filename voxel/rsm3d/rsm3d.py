@@ -82,6 +82,14 @@ class RSMBuilder:
     detector_axes : Sequence[str] | None
         xrayutilities detector axes (outer→inner). Provide one entry or an
         empty sequence to disable the detector rotation; omit to use ['z+'].
+    polarization : float | None
+        Fraction of the beam polarized in the horizontal (lab x) plane, e.g.
+        0.99 for a synchrotron. None disables the polarization correction.
+    lorentz : {"none", "rotation", "sin2theta"}
+        Lorentz correction. "rotation" uses the general rotation-method factor
+        L = 1/|e·(s0×s1)| about ``lorentz_axis``; "sin2theta" uses 1/sin(2θ).
+    lorentz_axis : {"x", "y", "z"}
+        Lab-frame rotation (scan) axis for ``lorentz="rotation"``.
     """
 
     def __init__(
@@ -96,7 +104,23 @@ class RSMBuilder:
         dtype=np.float32,
         sample_axes: Sequence[str] | None = None,
         detector_axes: Sequence[str] | None = None,
+        polarization: float | None = None,
+        lorentz: str = "none",
+        lorentz_axis: str = "z",
     ):
+        if polarization is not None and not (0.0 <= float(polarization) <= 1.0):
+            raise ValueError("polarization must be within [0, 1].")
+        lorentz = (lorentz or "none").lower()
+        if lorentz not in ("none", "rotation", "sin2theta"):
+            raise ValueError("lorentz must be 'none', 'rotation' or 'sin2theta'.")
+        lorentz_axis = (lorentz_axis or "z").lower()[:1]
+        if lorentz_axis not in ("x", "y", "z"):
+            raise ValueError("lorentz_axis must be 'x', 'y' or 'z'.")
+        self.polarization = None if polarization is None else float(polarization)
+        self.lorentz = lorentz
+        self.lorentz_axis = lorentz_axis
+        self._corr_cache = None
+
         # Support both new signature (setup, UB, df) and legacy (loader)
         if UB is None and df is None:
             # Legacy mode: first arg is a loader
@@ -122,8 +146,10 @@ class RSMBuilder:
 
         x0 = float(self.setup.xcenter) - (1.0 if center_is_one_based else 0.0)
         y0 = float(self.setup.ycenter) - (1.0 if center_is_one_based else 0.0)
-        x0 = np.clip(x0, 0, nx - 1)
-        y0 = np.clip(y0, 0, ny - 1)
+        # The beam center may sit on or beyond the ROI edge (half-detector
+        # geometry), so it is not clamped into the frame.
+        if not (np.isfinite(x0) and np.isfinite(y0)):
+            raise ValueError("Beam center must be finite.")
 
         # xrayutilities QConversion
         self.sample_angle_names = ("omega", "chi", "phi")
@@ -399,6 +425,52 @@ class RSMBuilder:
         self._has_tth = self.motor_map["tth"] in self.df.columns
 
     # ───────────────────────────────────────────────────────────────────────────
+    # Intensity corrections (polarization / Lorentz)
+    # ───────────────────────────────────────────────────────────────────────────
+    @property
+    def has_corrections(self) -> bool:
+        return self.polarization is not None or self.lorentz != "none"
+
+    def correction_factor(self, tth: float = 0.0) -> np.ndarray:
+        """Per-pixel multiplicative correction ``1 / (P·L)`` for one frame.
+
+        Only the detector arm angle changes the lab-frame pixel directions, so
+        the factor is cached for the most recent ``tth``.
+        """
+        if self._corr_cache is not None and self._corr_cache[0] == tth:
+            return self._corr_cache[1]
+
+        # With all sample angles at zero the sample frame equals the lab frame,
+        # so area() returns Q_lab = kf - ki with ki = k·ŷ (beam along +y).
+        zeros = (0.0,) * len(self.sample_angle_names)
+        angs = (*zeros, tth) if len(self.qconv.detectorAxis) else zeros
+        qx, qy, qz = self.qconv.area(*angs, wl=self.qconv.wavelength, deg=True)
+        k = _TWO_PI / float(self.qconv.wavelength)
+        s1 = np.stack((qx, qy + k, qz), axis=-1).astype(np.float64)
+        s1 /= np.linalg.norm(s1, axis=-1, keepdims=True)
+
+        corr = np.ones(self.img_shape, dtype=np.float64)
+        if self.polarization is not None:
+            p = self.polarization
+            # Lab x is horizontal, z is vertical (detector rows along z-).
+            P = p * (1.0 - s1[..., 0] ** 2) + (1.0 - p) * (1.0 - s1[..., 2] ** 2)
+            corr /= np.maximum(P, 1e-6)
+        if self.lorentz != "none":
+            # Multiply by 1/L; tiny floor only keeps direct-beam pixels from becoming exactly 0.
+            if self.lorentz == "rotation":
+                axis_idx = "xyz".index(self.lorentz_axis)
+                # e·(s0×s1) with s0 = ŷ
+                s0_x_s1 = np.cross(np.array([0.0, 1.0, 0.0]), s1)
+                inv_L = np.abs(s0_x_s1[..., axis_idx])
+            else:
+                inv_L = np.sqrt(np.clip(1.0 - s1[..., 1] ** 2, 0.0, 1.0))  # sin(2θ)
+            corr *= np.maximum(inv_L, 1e-6)
+
+        corr = corr.astype(self.dtype, copy=False)
+        self._corr_cache = (tth, corr)
+        return corr
+
+    # ───────────────────────────────────────────────────────────────────────────
     # Core mapping
     # ───────────────────────────────────────────────────────────────────────────
     def compute_full(self, verbose: bool = True, progress_callback=None):
@@ -490,6 +562,8 @@ class RSMBuilder:
 
             Q_samp[idx] = Qf
             HKL[idx] = HKLf
+            if self.has_corrections:
+                intensity_arr = intensity_arr * self.correction_factor(tth)
             Icube[idx] = intensity_arr
 
             if verbose and (idx % 10 == 0 or idx == Nf - 1):
@@ -521,6 +595,7 @@ class RSMBuilder:
         normalize: str = "mean",  # "mean", "sum", or None
         stream: bool = False,
         progress_callback=None,
+        symmetry: str = "none",  # "none", "mirror_y", or "friedel"
     ):
         """
         Scatter‐to‐grid re‐binning using xrayutilities Gridder3D (or FuzzyGridder3D).
@@ -543,6 +618,11 @@ class RSMBuilder:
             "mean" (default) → normalize by point‐counts; "sum" → sum weighting
         stream
             if True accumulate frame‐by‐frame (lower peak RAM, retains raw points)
+        symmetry
+            Fill the unmeasured half of reciprocal space (e.g. when the beam
+            center sits on the ROI edge) by also gridding symmetry-equivalent
+            points: "mirror_y" adds (x, -y, z) (Qy/K mirror); "friedel" adds
+            -Q (Friedel pairs). Use normalize="mean" so overlaps aren't doubled.
 
         Returns
         -------
@@ -554,15 +634,26 @@ class RSMBuilder:
         # select data array
         arr = self.Q_samp if space.lower() == "q" else self.hkl
 
+        symmetry = (symmetry or "none").lower()
+        if symmetry not in ("none", "mirror_y", "friedel"):
+            raise ValueError("symmetry must be 'none', 'mirror_y' or 'friedel'.")
+        # Per-axis sign of each copy of the point cloud that gets gridded.
+        copies = [(1.0, 1.0, 1.0)]
+        if symmetry == "mirror_y":
+            copies.append((1.0, -1.0, 1.0))
+        elif symmetry == "friedel":
+            copies.append((-1.0, -1.0, -1.0))
+
         # auto‐compute axis ranges if not provided
         if ranges is None:
-            ranges = tuple(
-                (
-                    float(np.nanmin(arr[..., i])),
-                    float(np.nanmax(arr[..., i])),
-                )
-                for i in range(3)
-            )
+            ranges = []
+            for i in range(3):
+                lo = float(np.nanmin(arr[..., i]))
+                hi = float(np.nanmax(arr[..., i]))
+                if any(c[i] < 0 for c in copies):
+                    lo, hi = min(lo, -hi), max(hi, -lo)
+                ranges.append((lo, hi))
+            ranges = tuple(ranges)
         (xmin, xmax), (ymin, ymax), (zmin, zmax) = ranges
         # spans for aspect ratios
         Lx = max(1e-12, xmax - xmin)
@@ -604,30 +695,33 @@ class RSMBuilder:
         except TypeError:
             G.dataRange(xmin, xmax, ymin, ymax, zmin, zmax)
 
+        def _feed(X, Y, Z, W):
+            for sx, sy, sz in copies:
+                if fuzzy and width is not None:
+                    G(sx * X, sy * Y, sz * Z, W, width=width)
+                else:
+                    G(sx * X, sy * Y, sz * Z, W)
+
         # feed scattered points
         if stream:
             # per‐frame loop
             for i in range(self.intensity.shape[0]):
-                Xi = arr[i, ..., 0].ravel()
-                Yi = arr[i, ..., 1].ravel()
-                Zi = arr[i, ..., 2].ravel()
-                Wi = self.intensity[i].ravel()
-                if fuzzy and width is not None:
-                    G(Xi, Yi, Zi, Wi, width=width)
-                else:
-                    G(Xi, Yi, Zi, Wi)
+                _feed(
+                    arr[i, ..., 0].ravel(),
+                    arr[i, ..., 1].ravel(),
+                    arr[i, ..., 2].ravel(),
+                    self.intensity[i].ravel(),
+                )
                 if progress_callback is not None:
                     progress_callback(i + 1, self.intensity.shape[0])
         else:
             # all‐points at once
-            X = arr[..., 0].ravel()
-            Y = arr[..., 1].ravel()
-            Z = arr[..., 2].ravel()
-            W = self.intensity.ravel()
-            if fuzzy and width is not None:
-                G(X, Y, Z, W, width=width)
-            else:
-                G(X, Y, Z, W)
+            _feed(
+                arr[..., 0].ravel(),
+                arr[..., 1].ravel(),
+                arr[..., 2].ravel(),
+                self.intensity.ravel(),
+            )
 
         # normalize
         do_norm = not (normalize and normalize.lower() == "sum")

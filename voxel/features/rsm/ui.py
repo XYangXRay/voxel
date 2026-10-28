@@ -173,6 +173,42 @@ def build_tabs(ctx):
             html.Span("Fuzzy gridder")
         html.Label("Fuzzy width", style=_lbl)
         html.Input(v_model=("width_fuzzy", ""), type="number", min="0", step="0.01", style=_inp)
+
+        html.Strong("Corrections", style="display:block; margin-top:16px;")
+        with html.Label(style=_lbl + " display:flex; align-items:center; gap:6px; cursor:pointer;"):
+            html.Input(type="checkbox", v_model=("polarization_enabled", False), style="margin:0; width:auto;")
+            html.Span("Polarization")
+        html.Label("Horizontal polarization fraction", style=_lbl)
+        html.Input(
+            v_model=("polarization_fraction", 0.99),
+            type="number", min="0", max="1", step="0.01",
+            disabled=("!polarization_enabled",),
+            style=_inp,
+        )
+        html.Label("Lorentz", style=_lbl)
+        with html.Select(v_model=("lorentz_mode", "none"), style=_inp):
+            html.Option("none", value="none")
+            html.Option("rotation 1/|e\u00b7(s0\u00d7s1)|", value="rotation")
+            html.Option("1/sin(2\u03b8)", value="sin2theta")
+        with html.Div(v_show="lorentz_mode === 'rotation'"):
+            html.Label("Rotation (scan) axis, lab frame", style=_lbl)
+            with html.Select(v_model=("lorentz_axis", "z"), style=_inp):
+                html.Option("z (vertical)", value="z")
+                html.Option("x (horizontal)", value="x")
+                html.Option("y (beam)", value="y")
+
+        html.Strong("Full space", style="display:block; margin-top:16px;")
+        html.Label("Symmetry fill (Regrid)", style=_lbl)
+        with html.Select(v_model=("symmetry_fill", "none"), style=_inp):
+            html.Option("none (measured half only)", value="none")
+            html.Option("mirror Qy \u2192 \u2212Qy (K \u2192 \u2212K)", value="mirror_y")
+            html.Option("Friedel Q \u2192 \u2212Q", value="friedel")
+        html.Div(
+            "Beam center may lie on or outside the ROI edge; use a symmetry fill "
+            "to reconstruct the unmeasured (Qy < 0) half. Build applies corrections; "
+            "Regrid applies the fill.",
+            style="font-size:0.75rem; color:#777; margin-top:4px;",
+        )
         with html.Div(style="display:flex; gap:8px; margin-top:14px;"):
             html.Button("\U0001F527 Build RSM", click=ctrl.build_rsm, style=_btn)
             html.Button("\U0001F9EE Regrid", click=ctrl.regrid, style=_btn)
