@@ -131,6 +131,11 @@ def create_server():
     server = get_server(name="voxel_web", client_type="vue3")
     state, ctrl = server.state, server.controller
     install_favicon(server, "Voxel")
+    # Static stylesheet: browser-cached, no per-frame cost.
+    server.enable_module({
+        "serve": {"voxel_ui": str(Path(__file__).resolve().parent.parent / "ui" / "web")},
+        "styles": ["voxel_ui/voxel.css"],
+    })
 
     state.setdefault("current_view", "RSM")
 
@@ -3566,98 +3571,7 @@ def create_server():
         # sized container reports a 0x0 client geometry, which makes trame
         # resize the underlying X render window to 0x0 and triggers a fatal
         # "X_ConfigureWindow BadValue (0x0)" error that kills the server.
-        html.Style(
-            "* { box-sizing: border-box; }"
-            "html, body { margin: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "
-            "'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; color: #1f2633; "
-            "-webkit-font-smoothing: antialiased; }"
-            "input, select, button, textarea { font-family: inherit; }"
-            # ---- Theme: form controls in the light panels (CSS only; no layout/JS cost)
-            "#control_panel input:not([type=checkbox]):not([type=radio]):not([type=range]),"
-            "#control_panel select, #control_panel textarea,"
-            "#voxel_chat_panel textarea, .vx-modal input {"
-            " padding: 6px 9px; font-size: 0.86rem; color: #1f2633; background: #ffffff;"
-            " border: 1px solid #d3d9e3; border-radius: 6px; outline: none;"
-            " transition: border-color 0.12s, box-shadow 0.12s; }"
-            "#control_panel input:not([type=checkbox]):not([type=radio]):not([type=range]):hover,"
-            "#control_panel select:hover, #control_panel textarea:hover { border-color: #aebbd0; }"
-            "#control_panel input:focus, #control_panel select:focus, #control_panel textarea:focus,"
-            "#voxel_chat_panel textarea:focus {"
-            " border-color: #3a7bff; box-shadow: 0 0 0 3px rgba(58,123,255,0.16); }"
-            "#control_panel input[readonly] { background: #f7f9fc; }"
-            "#control_panel input:disabled, #control_panel select:disabled { background: #f1f3f6; color: #8a93a3; }"
-            "input[type=checkbox], input[type=radio] { accent-color: #3a7bff; }"
-            "#control_panel button, #voxel_chat_panel button, .vx-modal button, .vx-header-btn {"
-            " font-size: 0.86rem; font-weight: 600; color: #1e3a5f; background: #f3f6fb;"
-            " border: 1px solid #cdd8ea; border-radius: 8px;"
-            " transition: background-color 0.12s, border-color 0.12s, color 0.12s; }"
-            "#control_panel button:hover:not(:disabled), #voxel_chat_panel button:hover,"
-            ".vx-modal button:hover, .vx-header-btn:hover {"
-            " background: #e4edff; border-color: #3a7bff; color: #1e4f9e; }"
-            "#control_panel button:active:not(:disabled) { background: #d6e4ff; }"
-            "#control_panel button:focus-visible { outline: 2px solid #3a7bff; outline-offset: 1px; }"
-            "#control_panel strong { color: #1e3a5f; font-size: 0.86rem; letter-spacing: 0.02em; }"
-            "#control_panel hr { border: none; border-top: 1px solid #e6e9ef !important; }"
-            # Thin scrollbars for the side panels
-            "#control_panel::-webkit-scrollbar { width: 8px; }"
-            "#control_panel::-webkit-scrollbar-thumb { background: #d5dbe5; border-radius: 4px; }"
-            "#control_panel::-webkit-scrollbar-thumb:hover { background: #b9c3d3; }"
-            "#control_panel { scrollbar-width: thin; scrollbar-color: #d5dbe5 transparent; }"
-            # Long rectangular frame slider: flat rectangular track with a
-            # rectangular thumb sized to sit inside the bar.
-            "input.frame-slider { -webkit-appearance: none; appearance: none; "
-            "width: 100%; height: 22px; background: transparent; cursor: pointer; margin: 0; }"
-            "input.frame-slider::-webkit-slider-runnable-track { height: 22px; "
-            "background: #2a2a2e; border: 1px solid #44444a; border-radius: 2px; }"
-            "input.frame-slider::-webkit-slider-thumb { -webkit-appearance: none; "
-            "appearance: none; width: 16px; height: 20px; margin-top: 1px; "
-            "background: #6aa9ff; border: 1px solid #cfe2ff; border-radius: 2px; }"
-            "input.frame-slider::-moz-range-track { height: 22px; background: #2a2a2e; "
-            "border: 1px solid #44444a; border-radius: 2px; }"
-            "input.frame-slider::-moz-range-thumb { width: 16px; height: 20px; border: none; "
-            "background: #6aa9ff; border: 1px solid #cfe2ff; border-radius: 2px; }"
-            # Dual-range \"Contrast Limits\" slider (right panel): two range
-            # inputs stacked over a shared track, each carrying one thumb. The
-            # inputs are transparent and pointer-events:none except on the
-            # thumbs, so both handles stay independently draggable; a colored
-            # fill div marks the selected [low, high] span between them.
-            ".dual-slider { position: relative; height: 28px; margin: 4px 0 2px; }"
-            ".dual-slider .track { position: absolute; top: 12px; left: 0; right: 0; "
-            "height: 4px; background: #44444a; border-radius: 2px; }"
-            ".dual-slider .fill { position: absolute; top: 12px; height: 4px; "
-            "background: #6aa9ff; border-radius: 2px; }"
-            ".dual-slider input[type=range] { -webkit-appearance: none; appearance: none; "
-            "position: absolute; top: 0; left: 0; width: 100%; height: 28px; margin: 0; "
-            "background: none; pointer-events: none; }"
-            ".dual-slider input[type=range]::-webkit-slider-runnable-track { height: 4px; "
-            "background: transparent; }"
-            ".dual-slider input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; "
-            "appearance: none; width: 16px; height: 16px; margin-top: -6px; border-radius: 50%; "
-            "background: #6aa9ff; border: 1px solid #cfe2ff; cursor: pointer; pointer-events: auto; }"
-            ".dual-slider input[type=range]::-moz-range-track { height: 4px; background: transparent; }"
-            ".dual-slider input[type=range]::-moz-range-thumb { width: 16px; height: 16px; "
-            "border-radius: 50%; background: #6aa9ff; border: 1px solid #cfe2ff; "
-            "cursor: pointer; pointer-events: auto; }"
-            # Animated barber-pole stripes for the top-of-viewer progress bar so
-            # the fill visibly \"moves\" while a job runs.
-            "@keyframes progress-stripes { from { background-position: 0 0; } "
-            "to { background-position: 40px 0; } }"
-            ".progress-stripes { background-image: linear-gradient(45deg, "
-            "rgba(255,255,255,0.20) 25%, transparent 25%, transparent 50%, "
-            "rgba(255,255,255,0.20) 50%, rgba(255,255,255,0.20) 75%, "
-            "transparent 75%, transparent); background-size: 40px 40px; "
-            "animation: progress-stripes 0.8s linear infinite; }"
-            # Indeterminate mode: a fixed-width fill that slides across the
-            # track, used for steps that can't report a real percentage
-            # (load/export). The !important width overrides the bound
-            # progress_value width, and transition:none stops it snapping.
-            "@keyframes progress-indeterminate { 0% { left: -40%; } "
-            "100% { left: 100%; } }"
-            ".progress-indeterminate { width: 40% !important; "
-            "animation: progress-indeterminate 1.1s ease-in-out infinite, "
-            "progress-stripes 0.8s linear infinite; "
-            "transition: none !important; }"
-        )
+        # Page CSS lives in voxel/ui/web/voxel.css (Vue drops <style> tags from templates).
         with html.Div(  # top header bar with the sidebar toggle and title
             style=(
                 "display:flex; align-items:center; gap:12px; height:64px; flex:0 0 auto; "

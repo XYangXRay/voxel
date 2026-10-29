@@ -9,18 +9,28 @@ the step callables, so it never reaches into ``create_server`` internals.
 from __future__ import annotations
 
 import asyncio
+import html as _html
 import inspect
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from trame.widgets import html
 
 from voxel.services.llm import LLMClient, LLMError
+from voxel.app.sandbox import Grant, Sandbox, SandboxError, resolve_grant
 
 MAX_TOOL_ROUNDS = 12
 MAX_DIR_ENTRIES = 200
+PY_TIMEOUT = float(os.environ.get("VOXEL_CHAT_PY_TIMEOUT", "120"))
+PY_MAX_OUTPUT = 8000
+# Opt-in: run model-written Python without asking first (new file access still asks).
+PY_AUTO_RUN = os.environ.get("VOXEL_CHAT_PY_AUTORUN", "0").lower() in ("1", "true", "yes")
+_PY_CMD_RE = re.compile(r"^/py(?:thon)?\b\s*(.*)$", re.S)
+_ALLOW_CMD_RE = re.compile(r"^/allow\s+(.+?)(?:\s+(rw|ro))?\s*$")
+_REVOKE_CMD_RE = re.compile(r"^/revoke\s+(.+?)\s*$")
 
 # key -> (type, description). Only these keys may be written by the assistant.
 PARAMS: dict[str, tuple[type, str]] = {
@@ -185,6 +195,35 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": (
+                "Run a Python script in an OS sandbox using the app's environment (numpy, scipy, "
+                "pandas, h5py, tifffile, matplotlib, xrayutilities, voxel ...). The sandbox has no "
+                "network and no file access except a private scratch dir (the cwd; save outputs "
+                "there). To read or write any other file/folder, list it in read_paths/write_paths "
+                "(absolute paths); the user must approve the code and each path. Returns stdout/stderr, "
+                "exit code and scratch_dir. It cannot access live app state."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Python source to run."},
+                    "read_paths": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Absolute files/folders the code needs to read.",
+                    },
+                    "write_paths": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Absolute files/folders the code needs to write (outside scratch).",
+                    },
+                },
+                "required": ["code"],
+            },
+        },
+    },
 ]
 
 SYSTEM_PROMPT = """You are the assistant inside Voxel, a web app for building and \
@@ -199,7 +238,121 @@ Rules:
 parameters unless the user gives explicit pixel bounds, and never run load_data afterwards (reloading discards the crop). \
 After cropping, build_rsm and regrid must be re-run.
 - Only use parameter keys listed in set_parameters. Use list_directory to locate files rather than guessing paths.
+- Use run_python only for custom analysis or file inspection that the other tools cannot do; \
+keep scripts short and print concise results. Request only the paths you need. \
+If the user declines a run or a path, do not retry it.
 - Keep the final reply short: what you did and the result."""
+
+
+_FENCE_RE = re.compile(r"```[^\n`]*\n?(.*?)(?:```|$)", re.S)
+_STASH_RE = re.compile(r"\x00(\d+)\x00")
+_TABLE_SEP_RE = re.compile(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$")
+
+
+def _inline_md(text: str) -> str:
+    """Inline Markdown on one line; the input is HTML-escaped first."""
+    codes: list[str] = []
+
+    def _code(m):
+        codes.append(f"<code>{m.group(1)}</code>")
+        return f"\x01{len(codes) - 1}\x01"
+
+    s = _html.escape(text, quote=True)
+    s = re.sub(r"`([^`]+)`", _code, s)
+    s = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", s)
+    # Italic only when `*` follows whitespace, so values like "200,*,*" stay literal.
+    s = re.sub(r"(?<!\S)\*(?![\s*])(.+?)(?<![\s*])\*(?!\w)", r"<em>\1</em>", s)
+    s = re.sub(r"~~(.+?)~~", r"<del>\1</del>", s)
+    # Only http(s) links; the URL is already escaped, so it cannot break out of the attribute.
+    s = re.sub(
+        r"\[([^\]]+)\]\((https?://[^\s)]+)\)",
+        r'<a href="\2" target="_blank" rel="noopener noreferrer">\1</a>',
+        s,
+    )
+    return re.sub(r"\x01(\d+)\x01", lambda m: codes[int(m.group(1))], s)
+
+
+def _table_md(rows: list[str]) -> str:
+    def cells(row):
+        return [c.strip() for c in row.strip().strip("|").split("|")]
+
+    head, body = cells(rows[0]), [cells(r) for r in rows[2:]]
+    out = ["<table><thead><tr>", *(f"<th>{_inline_md(c)}</th>" for c in head), "</tr></thead><tbody>"]
+    for r in body:
+        out += ["<tr>", *(f"<td>{_inline_md(c)}</td>" for c in r), "</tr>"]
+    out.append("</tbody></table>")
+    return "".join(out)
+
+
+def render_markdown(text: str) -> str:
+    """Render a safe subset of Markdown to HTML. All raw HTML in ``text`` is escaped."""
+    blocks: list[str] = []
+
+    def _fence(m):
+        blocks.append(f"<pre><code>{_html.escape(m.group(1).rstrip(chr(10)))}</code></pre>")
+        return f"\n\x00{len(blocks) - 1}\x00\n"
+
+    text = _FENCE_RE.sub(_fence, text or "")
+    out: list[str] = []
+    para: list[str] = []
+    table: list[str] = []
+    list_tag: Optional[str] = None
+
+    def flush():
+        nonlocal list_tag
+        if para:
+            out.append("<p>" + "<br>".join(para) + "</p>")
+            para.clear()
+        if table:
+            if len(table) >= 2 and _TABLE_SEP_RE.match(table[1].strip()):
+                out.append(_table_md(table))
+            else:
+                out.append("<p>" + "<br>".join(_inline_md(r) for r in table) + "</p>")
+            table.clear()
+        if list_tag:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+
+    for line in text.split("\n"):
+        s = line.strip()
+        if m := _STASH_RE.fullmatch(s):
+            flush()
+            out.append(blocks[int(m.group(1))])
+        elif not s:
+            flush()
+        elif s.startswith("|"):
+            if not table:
+                flush()
+            table.append(s)
+        elif m := re.match(r"(#{1,6})\s+(.*)", s):
+            flush()
+            level = min(6, len(m.group(1)) + 2)
+            out.append(f"<h{level}>{_inline_md(m.group(2))}</h{level}>")
+        elif re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", s):
+            flush()
+            out.append("<hr>")
+        elif (m := re.match(r"[-*+]\s+(.*)", s)) or (n := re.match(r"\d+[.)]\s+(.*)", s)):
+            tag = "ul" if m else "ol"
+            item = (m or n).group(1)
+            if list_tag != tag:
+                flush()
+                out.append(f"<{tag}>")
+                list_tag = tag
+            out.append(f"<li>{_inline_md(item)}</li>")
+        elif s.startswith(">"):
+            flush()
+            out.append(f"<blockquote>{_inline_md(s.lstrip('> '))}</blockquote>")
+        else:
+            if table or list_tag:
+                flush()
+            para.append(_inline_md(s))
+    flush()
+    return "".join(out)
+
+
+def _strip_fence(code: str) -> str:
+    m = re.fullmatch(r"\s*```[\w+-]*\n(.*?)\n?```\s*", code, re.S)
+    return m.group(1) if m else code
 
 
 def _coerce(value: Any, typ: type) -> Any:
@@ -244,18 +397,26 @@ class ChatAssistant:
         self.client = LLMClient()
         self.history: list[dict] = []
         self._task: Optional[asyncio.Task] = None
+        self._approval: Optional[asyncio.Future] = None
+        self.sandbox = Sandbox()
+        self.grants: dict[str, Grant] = {}
 
         state.setdefault("chat_open", False)
         state.setdefault("chat_busy", False)
         state.setdefault("chat_input", "")
         state.setdefault("chat_messages", [])
         state.setdefault("chat_model", self.client.base_url)
+        state.setdefault("chat_pending_code", "")
+        state.setdefault("chat_pending_paths", [])
+        state.setdefault("chat_grants", [])
+        state.setdefault("chat_sandbox", self.sandbox.backend or "unavailable")
 
     # ---- UI-facing -------------------------------------------------------
     def _post(self, role: str, text: str):
-        self.state.chat_messages = list(self.state.chat_messages or []) + [
-            {"role": role, "text": text}
-        ]
+        msg = {"role": role, "text": text}
+        if role == "assistant":
+            msg["html"] = render_markdown(text)
+        self.state.chat_messages = list(self.state.chat_messages or []) + [msg]
         self.state.flush()
 
     def send(self, text: Optional[str] = None):
@@ -264,11 +425,16 @@ class ChatAssistant:
             return
         self.state.chat_input = ""
         self._post("user", text)
+        if self._grant_command(text):
+            return
         self.state.chat_busy = True
         self.state.flush()
-        self._task = asyncio.get_event_loop().create_task(self._run(text))
+        py = _PY_CMD_RE.match(text)
+        coro = self._run_user_python(_strip_fence(py.group(1))) if py else self._run(text)
+        self._task = asyncio.get_event_loop().create_task(coro)
 
     def stop(self):
+        self._resolve_approval("deny")
         if self._task is not None and not self._task.done():
             self._task.cancel()
 
@@ -276,6 +442,140 @@ class ChatAssistant:
         self.stop()
         self.history = []
         self.state.chat_messages = []
+
+    def approve(self, scope: str = "once"):
+        self._resolve_approval("session" if scope == "session" else "once")
+
+    def deny(self):
+        self._resolve_approval("deny")
+
+    def _resolve_approval(self, decision: str):
+        if self._approval is not None and not self._approval.done():
+            self._approval.set_result(decision)
+
+    # ---- file-system grants ----------------------------------------------
+    def _sync_grants(self):
+        self.state.chat_grants = [
+            {"path": g.path, "label": g.label()} for g in sorted(self.grants.values(), key=lambda g: g.path)
+        ]
+        self.state.flush()
+
+    def _add_grants(self, grants: list[Grant]):
+        for g in grants:
+            prev = self.grants.get(g.path)
+            self.grants[g.path] = Grant(g.path, g.write or bool(prev and prev.write))
+        self._sync_grants()
+
+    def revoke(self, path: str):
+        if self.grants.pop(str(path), None) is not None:
+            self._post("tool", f"🔒 revoked: {path}")
+            self._sync_grants()
+
+    def _covered(self, req: Grant) -> bool:
+        for g in self.grants.values():
+            inside = req.path == g.path or req.path.startswith(g.path.rstrip(os.sep) + os.sep)
+            if inside and (g.write or not req.write):
+                return True
+        return False
+
+    def _grant_command(self, text: str) -> bool:
+        """Handle /allow, /revoke and /grants; True if ``text`` was one of them."""
+        if text.strip() == "/grants":
+            lines = [g.label() for g in self.grants.values()] or ["(none)"]
+            self._post("tool", "🔒 sandbox access grants:\n" + "\n".join(lines)
+                       + f"\nscratch (always read-write): {self.sandbox.scratch}")
+            return True
+        if m := _ALLOW_CMD_RE.match(text):
+            try:
+                g = resolve_grant(m.group(1), write=m.group(2) == "rw")
+            except SandboxError as exc:
+                self._post("error", f"/allow: {exc}")
+                return True
+            self._add_grants([g])
+            self._post("tool", f"🔓 granted {g.label()}")
+            return True
+        if m := _REVOKE_CMD_RE.match(text):
+            path = os.path.realpath(os.path.expanduser(m.group(1)))
+            if path in self.grants:
+                self.revoke(path)
+            else:
+                self._post("error", f"/revoke: no grant for {path}")
+            return True
+        return False
+
+    async def _ask(self, code: str, new_grants: list[Grant]) -> str:
+        """Show the approval box; resolves to 'deny', 'once' or 'session'."""
+        self._approval = asyncio.get_event_loop().create_future()
+        self.state.chat_pending_code = code
+        self.state.chat_pending_paths = [g.label() for g in new_grants]
+        self.state.flush()
+        try:
+            return await self._approval
+        finally:
+            self._approval = None
+            self.state.chat_pending_code = ""
+            self.state.chat_pending_paths = []
+            self.state.flush()
+
+    # ---- python execution ------------------------------------------------
+    async def _exec_python(self, code: str, extra: Optional[list[Grant]] = None) -> dict:
+        grants = list(self.grants.values()) + list(extra or [])
+        return await self.sandbox.run(code, grants, timeout=PY_TIMEOUT, max_output=PY_MAX_OUTPUT)
+
+    def _post_py_result(self, result: dict):
+        head = f"exit {result['exit_code']}" + (f" · {result['error']}" if "error" in result else "")
+        body = result["output"].rstrip() or "(no output)"
+        if result.get("blocked_paths"):
+            body += "\n🔒 Blocked by the sandbox: " + ", ".join(result["blocked_paths"])
+            body += "\nGrant access with: /allow <path> [rw]"
+        elif "hint" in result:
+            body += "\n🔒 " + result["hint"]
+        self._post("error" if result["exit_code"] else "tool", f"▶ python ({head})\n{body}")
+
+    async def _run_user_python(self, code: str):
+        try:
+            if not code.strip():
+                self._post("error", "Usage: /py <python code>  (a ```python fenced block also works)")
+                return
+            result = await self._exec_python(code)
+            self._post_py_result(result)
+            # Let the model see what the user ran, so follow-up questions have context.
+            self.history.append({
+                "role": "user",
+                "content": f"I ran this Python:\n```python\n{code}\n```\nResult: "
+                + json.dumps(result)[:PY_MAX_OUTPUT],
+            })
+        except asyncio.CancelledError:
+            self._post("assistant", "(Cancelled.)")
+        except Exception as exc:
+            self._post("error", f"{type(exc).__name__}: {exc}")
+        finally:
+            self.state.chat_busy = False
+            self.state.flush()
+
+    async def _tool_run_python(self, code: str, read_paths=None, write_paths=None) -> dict:
+        if not code.strip():
+            return {"error": "empty code"}
+        requested, errors = [], []
+        for paths, write in ((read_paths, False), (write_paths, True)):
+            for p in paths if isinstance(paths, list) else []:
+                try:
+                    requested.append(resolve_grant(str(p), write=write))
+                except SandboxError as exc:
+                    errors.append(str(exc))
+        if errors:
+            return {"error": "Invalid paths: " + "; ".join(errors)}
+        new = [g for g in requested if not self._covered(g)]
+        if new or not PY_AUTO_RUN:
+            decision = await self._ask(code, new)
+            if decision == "deny":
+                self._post("tool", "✖ python run declined")
+                return {"error": "The user declined to run this code."}
+            if decision == "session":
+                self._add_grants(new)
+        result = await self._exec_python(code, extra=new)
+        self._post_py_result(result)
+        return result
 
     # ---- agent loop ------------------------------------------------------
     async def _run(self, text: str):
@@ -306,7 +606,8 @@ class ChatAssistant:
                     except json.JSONDecodeError as exc:
                         result = {"error": f"Invalid JSON arguments: {exc}"}
                     else:
-                        self._post("tool", f"\u2699 {name}({json.dumps(args)[:200]})")
+                        shown = "" if name == "run_python" else json.dumps(args)[:200]
+                        self._post("tool", f"\u2699 {name}({shown})")
                         result = await self._call_tool(name, args)
                     self.history.append(
                         {
@@ -343,7 +644,13 @@ class ChatAssistant:
                 return {"ok": True, "pipeline": self.summary()}
             if name == "list_directory":
                 return self._list_directory(str(args.get("path", "")))
+            if name == "run_python":
+                return await self._tool_run_python(
+                    str(args.get("code", "")), args.get("read_paths"), args.get("write_paths")
+                )
             return {"error": f"Unknown tool '{name}'."}
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             return {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -453,68 +760,141 @@ def build_chat_panel(assistant: ChatAssistant):
             "position:fixed; right:24px; bottom:24px; z-index:900; "
             "width:400px; max-width:calc(100vw - 16px); height:520px; max-height:calc(100vh - 16px); "
             "min-width:280px; min-height:240px; resize:both; "
-            "display:flex; flex-direction:column; background:#ffffff; color:rgba(0,0,0,0.87); "
-            "border:1px solid #c8d4e6; border-radius:8px; box-shadow:0 6px 24px rgba(0,0,0,0.35); "
-            "font-family:sans-serif; overflow:hidden;"
+            "display:flex; flex-direction:column; background:#ffffff; color:#1f2633; "
+            "border:1px solid #d6dfec; border-radius:12px; box-shadow:0 12px 36px rgba(15,42,77,0.28); "
+            "overflow:hidden;"
         ),
     ):
         with html.Div(
             mousedown=_DRAG_JS,
             title="Drag to move",
             style=(
-                "display:flex; align-items:center; gap:8px; padding:8px 10px; "
-                "background:#d4e4fa; border-bottom:1px solid #a0b8d4; "
+                "display:flex; align-items:center; gap:8px; padding:9px 12px; "
+                "background:#f3f7ff; border-bottom:1px solid #dbe6fa; "
                 "cursor:move; user-select:none; touch-action:none;"
             )
         ):
+            html.Img(src="logo.png", alt="", style="width:22px; height:22px; flex:none; pointer-events:none;")
             with html.Div(style="flex:1; min-width:0;"):
-                html.Strong("Assistant")
+                html.Strong("Assistant", style="color:#0f2a4d; font-size:0.92rem;")
                 html.Div(
                     "{{ chat_model }}",
-                    style="font-size:0.7rem; color:#555; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;",
+                    style="font-size:0.7rem; color:#6b7385; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;",
                 )
-            html.Button("Clear", click=assistant.clear, style="padding:3px 8px; cursor:pointer;")
-            html.Button("\u2715", click="chat_open = false", title="Close", style="padding:3px 8px; cursor:pointer;")
+            html.Button("Clear", click=assistant.clear, style="padding:4px 10px; cursor:pointer;")
+            html.Button("\u2715", click="chat_open = false", title="Close", style="padding:4px 9px; cursor:pointer;")
         with html.Div(
             style=(
-                "flex:1; overflow-y:auto; padding:10px; display:flex; "
-                "flex-direction:column-reverse; gap:6px; background:#fafafa;"
+                "flex:1; overflow-y:auto; padding:12px; display:flex; "
+                "flex-direction:column-reverse; gap:8px; background:#f8fafc;"
             )
         ):
-            html.Div("Thinking\u2026", v_show="chat_busy", style="font-size:0.8rem; color:#888; font-style:italic;")
-            html.Div(
-                "{{ m.text }}",
+            html.Div("Thinking\u2026", v_show="chat_busy", style="font-size:0.8rem; color:#8a93a3; font-style:italic;")
+            with html.Div(
                 v_for="(m, i) in [...chat_messages].reverse()",
                 key="i",
                 style=(
-                    "`white-space:pre-wrap; word-break:break-word; font-size:0.85rem; "
-                    "padding:6px 9px; border-radius:6px; max-width:92%; "
+                    "`white-space:pre-wrap; word-break:break-word; font-size:0.85rem; line-height:1.45; "
+                    "padding:7px 11px; max-width:88%; "
+                    "border-radius:${m.role === 'user' ? '12px 12px 4px 12px' : '12px 12px 12px 4px'}; "
                     "align-self:${m.role === 'user' ? 'flex-end' : 'flex-start'}; "
-                    "background:${m.role === 'user' ? '#3a7bff' : m.role === 'tool' ? '#eef1f5' "
-                    ": m.role === 'error' ? '#fde2e2' : '#ffffff'}; "
-                    "color:${m.role === 'user' ? '#ffffff' : m.role === 'tool' ? '#556' : '#222'}; "
-                    "font-family:${m.role === 'tool' ? 'monospace' : 'inherit'}; "
-                    "border:1px solid ${m.role === 'user' ? '#3a7bff' : '#e0e0e0'};`",
+                    "background:${m.role === 'user' ? '#3a7bff' : m.role === 'tool' ? '#eef2f8' "
+                    ": m.role === 'error' ? '#fdecec' : '#ffffff'}; "
+                    "color:${m.role === 'user' ? '#ffffff' : m.role === 'tool' ? '#4a5568' "
+                    ": m.role === 'error' ? '#a12626' : '#1f2633'}; "
+                    "font-family:${m.role === 'tool' ? 'ui-monospace, Menlo, monospace' : 'inherit'}; "
+                    "font-size:${m.role === 'tool' ? '0.75rem' : '0.85rem'}; "
+                    "border:1px solid ${m.role === 'user' ? '#3a7bff' : m.role === 'error' ? '#f5c2c2' : '#e3e8f0'};`",
+                ),
+            ):
+                # m.html is produced by render_markdown(), which escapes all raw HTML.
+                html.Div(v_if="m.html", v_html="m.html", classes="vx-md")
+                html.Span("{{ m.text }}", v_else=True)
+        with html.Div(
+            v_if="chat_pending_code",
+            style=(
+                "padding:10px 12px; border-top:1px solid #f0d58a; background:#fff8e1; "
+                "display:flex; flex-direction:column; gap:8px; max-height:45%;"
+            ),
+        ):
+            html.Div(
+                "\u26a0 The assistant wants to run this Python code in the sandbox:",
+                style="font-size:0.8rem; font-weight:600; color:#7a4a00;",
+            )
+            html.Pre(
+                "{{ chat_pending_code }}",
+                style=(
+                    "margin:0; padding:8px 10px; overflow:auto; background:#1e2430; color:#e6edf7; "
+                    "border-radius:6px; font-size:0.75rem; font-family:ui-monospace, Menlo, monospace;"
                 ),
             )
-        with html.Div(style="display:flex; gap:6px; padding:8px; border-top:1px solid #e0e0e0;"):
+            with html.Div(v_if="chat_pending_paths.length", style="font-size:0.78rem; color:#7a4a00;"):
+                html.Div("\U0001F4C1 It also requests file-system access to:", style="font-weight:600;")
+                html.Div(
+                    "{{ p }}",
+                    v_for="(p, i) in chat_pending_paths",
+                    key="i",
+                    style="font-family:ui-monospace, Menlo, monospace; word-break:break-all; padding-left:8px;",
+                )
+            with html.Div(style="display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap;"):
+                html.Button("Deny", click=assistant.deny, style="padding:5px 14px; cursor:pointer;")
+                html.Button(
+                    "Allow for session",
+                    v_if="chat_pending_paths.length",
+                    click=(assistant.approve, "['session']"),
+                    title="Run, and keep the requested file access for this session",
+                    style="padding:5px 14px; cursor:pointer;",
+                )
+                html.Button(
+                    "\u25b6 Run once", click=(assistant.approve, "['once']"), classes="vx-primary",
+                    style="padding:5px 14px; cursor:pointer;",
+                )
+        with html.Div(
+            v_if="chat_grants.length",
+            style=(
+                "padding:6px 12px; border-top:1px solid #e6e9ef; background:#f7f9fc; "
+                "font-size:0.72rem; color:#4a5568; display:flex; flex-wrap:wrap; gap:6px; align-items:center;"
+            ),
+        ):
+            html.Span("\U0001F513 Access:", style="font-weight:600;")
+            with html.Span(
+                v_for="g in chat_grants",
+                key="g.path",
+                title=("g.label",),
+                style=(
+                    "display:inline-flex; align-items:center; gap:4px; padding:1px 6px; "
+                    "background:#ffffff; border:1px solid #d6dfec; border-radius:10px; max-width:100%;"
+                ),
+            ):
+                html.Span(
+                    "{{ g.label }}",
+                    style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:260px;",
+                )
+                html.Span(
+                    "\u2715",
+                    click=(assistant.revoke, "[g.path]"),
+                    title="Revoke",
+                    style="cursor:pointer; color:#a12626;",
+                )
+        with html.Div(style="display:flex; gap:8px; padding:10px; border-top:1px solid #e6e9ef; background:#ffffff;"):
             html.Textarea(
                 v_model=("chat_input", ""),
                 rows="2",
-                placeholder="e.g. load CMS data from ~/data/run5 scans 10-40, build, regrid 200 and show it",
+                placeholder="Ask the assistant; /py <code> runs sandboxed Python; /allow <path> [rw] grants access",
                 disabled=("chat_busy",),
                 v_on_keydown_enter_exact_prevent=(assistant.send, "[chat_input]"),
-                style="flex:1; resize:none; font-size:0.85rem; padding:6px;",
+                style="flex:1; resize:none; font-size:0.85rem; padding:8px 10px;",
             )
             html.Button(
                 "Send",
                 v_show="!chat_busy",
                 click=(assistant.send, "[chat_input]"),
-                style="padding:0 12px; cursor:pointer;",
+                classes="vx-primary",
+                style="padding:0 16px; cursor:pointer;",
             )
             html.Button(
                 "Stop",
                 v_show="chat_busy",
                 click=assistant.stop,
-                style="padding:0 12px; cursor:pointer;",
+                style="padding:0 16px; cursor:pointer;",
             )
