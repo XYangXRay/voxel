@@ -56,6 +56,7 @@ from vtkmodules.vtkRenderingCore import (
     vtkTextActor,  # 2D text placed at a display-space position (scale-bar label)
     vtkVolume,
     vtkVolumeProperty,
+    vtkWindowToImageFilter,
 )
 from vtkmodules.vtkInteractionStyle import (  # camera vs. locked styles for the ROI selector
     vtkInteractorStyleTrackballCamera,
@@ -385,7 +386,10 @@ def create_server():
     state.setdefault("hq_snapshot_busy", False)
 
     renderer = vtkRenderer()
-    renderer.SetBackground(0.10, 0.10, 0.12)
+    # Same vertical gradient as the tomography viewer (Background = bottom, Background2 = top).
+    renderer.GradientBackgroundOn()
+    renderer.SetBackground(0.02, 0.05, 0.20)  # deep dark blue
+    renderer.SetBackground2(0.85, 0.86, 0.88)  # bright gray
     renderer.SetLayer(0)
 
     # Overlay renderer for the world-axes gizmo. It sits on a higher layer and
@@ -733,6 +737,8 @@ def create_server():
         "grab_offset": (0.0, 0.0),
         "fixed": (0.0, 0.0),         # fixed reference point during a resize
     }
+    # True while the box itself is writing crop_* (so the crop observer doesn't echo it back).
+    roi_sync = {"from_box": False}
 
     # Rectangle outline (closed polyline through the 4 corners).
     roi_outline_pts = vtkPoints()
@@ -2237,11 +2243,49 @@ def create_server():
             col_hi = min(intensity_nx - 1, col_lo + 1)
         if row_hi <= row_lo:
             row_hi = min(intensity_ny - 1, row_lo + 1)
-        state.crop_col_min = col_lo
-        state.crop_col_max = col_hi
-        state.crop_row_min = row_lo
-        state.crop_row_max = row_hi
-        state.flush()
+        # Guard: these writes must not bounce back through _on_crop_bounds_change.
+        roi_sync["from_box"] = True
+        try:
+            state.crop_col_min = col_lo
+            state.crop_col_max = col_hi
+            state.crop_row_min = row_lo
+            state.crop_row_max = row_hi
+            state.flush()
+        finally:
+            roi_sync["from_box"] = False
+
+    def _roi_from_bounds(r0, r1, c0, c1):
+        """Place an axis-aligned ROI box over frame rows [r0, r1] and cols [c0, c1]."""
+        ny = intensity_ny or 1
+        # Rows are displayed vertically flipped (see _show_intensity_frame).
+        y_lo, y_hi = (ny - 1) - r1, (ny - 1) - r0
+        roi_state["cx"] = (c0 + c1) / 2.0
+        roi_state["cy"] = (y_lo + y_hi) / 2.0
+        roi_state["hw"] = max(MIN_HALF, (c1 - c0) / 2.0)
+        roi_state["hh"] = max(MIN_HALF, (r1 - r0) / 2.0)
+        roi_state["angle"] = 0.0
+
+    def _crop_bounds_from_state():
+        try:
+            r0, r1, c0, c1 = (
+                int(float(getattr(state, k)))
+                for k in ("crop_row_min", "crop_row_max", "crop_col_min", "crop_col_max")
+            )
+        except (TypeError, ValueError):
+            return None
+        return (r0, r1, c0, c1) if r1 > r0 and c1 > c0 else None
+
+    @state.change("crop_row_min", "crop_row_max", "crop_col_min", "crop_col_max")
+    def _on_crop_bounds_change(**kwargs):
+        # Typed / assistant-set crop bounds move the on-screen ROI box to match.
+        if roi_sync["from_box"] or not roi_state["active"] or roi_state.get("grab"):
+            return
+        bounds = _crop_bounds_from_state()
+        if bounds is None or intensity_ny is None:
+            return  # e.g. mid-update while min/max are set one at a time
+        _roi_from_bounds(*bounds)
+        _roi_refresh_actors()
+        _roi_render()
 
     def _roi_render():
         render_window.Render()
@@ -2571,6 +2615,10 @@ def create_server():
         # it so the user can move/resize/rotate it to refine the crop.
         if bool(getattr(state, "roi_show", True)):
             _roi_init_geometry()
+            # Reuse crop bounds that were already set (e.g. typed or by the assistant).
+            bounds = _crop_bounds_from_state()
+            if bounds is not None and bounds[1] < (intensity_ny or 0) and bounds[3] < (intensity_nx or 0):
+                _roi_from_bounds(*bounds)
             _roi_set_active(True)
             _roi_update_crop_state()
         else:
@@ -2801,32 +2849,16 @@ def create_server():
                 # for the previous frame) is never drawn in the new view; it is
                 # re-placed at the correct spot right after.
                 _roi_set_active(False)
-                # Capture the OLD frame height before the redisplay overwrites
-                # intensity_ny; it is needed to remap the ROI through the
-                # vertical flip into the cropped frame's coordinates.
-                h_old = intensity_ny
                 _show_intensity_frame(idx, reset_camera=True)
                 # Re-place the beam-center cross for the cropped frame (its
                 # dimensions and the beam center both changed).
                 _cross_init_geometry()
                 _cross_set_active(True)
                 if bool(getattr(state, "roi_show", True)):
-                    # Keep the ROI box over the same physical region of the
-                    # (now cropped) intensity map instead of snapping back to a
-                    # default centered box (mirrors the beam-center cross).
-                    # Columns shift by the crop origin c0; because the frame is
-                    # displayed vertically flipped, world-y shifts by
-                    # (r1 - h_old). Box size and rotation are unchanged.
-                    old_cx, old_cy = roi_state["cx"], roi_state["cy"]
-                    old_hw, old_hh = roi_state["hw"], roi_state["hh"]
-                    old_angle = roi_state["angle"]
+                    # The cropped region is now the whole frame: frame the ROI
+                    # box around it so the box and the crop inputs agree.
                     _roi_init_geometry()  # recompute handle_r / z for new frame+zoom
-                    if h_old is not None:
-                        roi_state["cx"] = old_cx - c0
-                        roi_state["cy"] = old_cy - (h_old - r1)
-                        roi_state["hw"] = old_hw
-                        roi_state["hh"] = old_hh
-                        roi_state["angle"] = old_angle
+                    _roi_from_bounds(0, r1 - r0, 0, c1 - c0)
                     _roi_set_active(True)
                     _roi_update_crop_state()
                 _roi_render()
@@ -3542,6 +3574,33 @@ def create_server():
             "task_running": current_task is not None and not current_task.done(),
         }
 
+    def _capture_view_rgb():
+        """Read the current 3D/intensity view back as an (H, W, 3) uint8 array (row 0 = top)."""
+        render_window.Render()
+        w2i = vtkWindowToImageFilter()
+        w2i.SetInput(render_window)
+        w2i.SetInputBufferTypeToRGB()
+        w2i.ReadFrontBufferOff()
+        w2i.Update()
+        img = w2i.GetOutput()
+        w, h, _ = img.GetDimensions()
+        arr = numpy_support.vtk_to_numpy(img.GetPointData().GetScalars()).reshape(h, w, -1)
+        return np.ascontiguousarray(arr[::-1, :, :3])
+
+    def _chat_data():
+        return {
+            "frames": current_frames,
+            "volume": regrid_volume,
+            "axes": regrid_axes,
+            "space": _ensure_path(state.space) or "q",
+            "frame_index": int(_float(getattr(state, "intensity_frame_index", 0), 0)),
+            "beam_center": (_float(state.exp_bc_h, 0.0), _float(state.exp_bc_w, 0.0)),
+            "log_view": bool(getattr(state, "log_view", True)),
+            "colormap": _ensure_path(state.colormap) or "viridis",
+            "view_mode": "intensity frame" if bool(getattr(state, "intensity_slider_show", False))
+            else ("3D volume" if current_volume is not None else "empty"),
+        }
+
     assistant = ChatAssistant(
         state,
         actions={
@@ -3559,9 +3618,11 @@ def create_server():
             "export_npz": export_npz,
             "stop_task": stop_task,
             "set_layer_visibility": _chat_set_layer,
+            "capture_view": _capture_view_rgb,
         },
         summary=_pipeline_summary,
         browse_root=browse_root,
+        data=_chat_data,
     )
 
     with DivLayout(server) as layout:
@@ -3732,7 +3793,8 @@ def create_server():
                     "user-select:none; touch-action:none;"
                 ),
             )
-            with html.Div(style="flex:1; min-width:0; height:100%; background:#0f0f12; display:flex; flex-direction:column;"):
+            # CSS twin of the VTK gradient so the viewer doesn't flash a different color before the first frame.
+            with html.Div(style="flex:1; min-width:0; height:100%; background:linear-gradient(to top, #050d33, #d9dbe0); display:flex; flex-direction:column;"):
                 # Progress bar pinned to the top of the viewer. Shown only while
                 # a long-running step runs (load / build / regrid / export). For
                 # build/regrid the fill width is a real per-frame percentage;

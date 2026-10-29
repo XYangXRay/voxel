@@ -32,6 +32,7 @@ sim_catalog.db
 tests/*
 !tests/test_import_isolation.py
 !tests/test_voxel_core.py
+!tests/test_beam_center.py
 
 setup/
 

@@ -17,6 +17,7 @@ build-core = { cmd = "maturin develop --release -m voxel_core/Cargo.toml", input
     "voxel_core/pyproject.toml",
 ], outputs = [".pixi/envs/default/lib/python3.11/site-packages/voxel_core/*.so"] }
 test-core = { cmd = "python tests/test_voxel_core.py", depends-on = ["build-core"] }
+test-beam-center = "python tests/test_beam_center.py"
 
 [dependencies]
 python = "3.11.*"

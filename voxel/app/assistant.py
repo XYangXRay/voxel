@@ -24,6 +24,8 @@ from voxel.app.sandbox import Grant, Sandbox, SandboxError, resolve_grant
 
 MAX_TOOL_ROUNDS = 12
 MAX_DIR_ENTRIES = 200
+MAX_IMAGES_IN_CONTEXT = 2
+MAX_IMAGE_EDGE = 768
 PY_TIMEOUT = float(os.environ.get("VOXEL_CHAT_PY_TIMEOUT", "120"))
 PY_MAX_OUTPUT = 8000
 # Opt-in: run model-written Python without asking first (new file access still asks).
@@ -224,6 +226,78 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": (
+                "Look at the data: attaches an image for you to inspect visually. source='view' is a "
+                "snapshot of the current 3D view (or intensity viewer); source='frame' renders one "
+                "detector frame (log scale, row 0 at top); source='frames_max' renders the per-pixel max "
+                "over all loaded frames. Visual estimates of positions are approximate; use analyze_data "
+                "for exact numbers."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "enum": ["view", "frame", "frames_max"]},
+                    "frame_index": {"type": "integer", "description": "Frame for source='frame' (default: frame shown in the viewer)."},
+                },
+                "required": ["source"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_data",
+            "description": (
+                "Exact quantitative analysis of data loaded in the app: statistics (min/max/mean/median/"
+                "percentiles/sum, saturation hint), the brightest peaks with position, background-"
+                "subtracted centroid, FWHM and integrated intensity, and optional box integration. "
+                "target='frame' (pixels: row, col), 'frames_sum' (sum over all frames), or 'volume' "
+                "(regridded RSM in Qx/Qy/Qz or H/K/L units)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["frame", "frames_sum", "volume"]},
+                    "frame_index": {"type": "integer", "description": "Frame for target='frame' (default: frame shown in the viewer)."},
+                    "n_peaks": {"type": "integer", "description": "Number of peaks to report (1-20, default 5)."},
+                    "box": {
+                        "type": "array",
+                        "description": (
+                            "Optional integration box. frame: [row_min, row_max, col_min, col_max] in pixels. "
+                            "volume: [[x_min, x_max], [y_min, y_max], [z_min, z_max]] in axis units."
+                        ),
+                    },
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_beam_center",
+            "description": (
+                "Estimate the beam center (center of the SAXS/WAXS scattering rings) from the loaded "
+                "detector data by maximizing ring concentricity. Works with partial rings, gaps, a beam "
+                "stop, and centers outside the detector. Returns row/col (pixels, row 0 at top), "
+                "'reliable' (based on how sharply the fit locks), uncertainty and ring radii. With "
+                "apply=true a reliable result is written into the beam-center fields (exp_bc_h/exp_bc_w)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "enum": ["frames_sum", "frame"],
+                               "description": "frames_sum (default, best signal) or a single frame."},
+                    "frame_index": {"type": "integer"},
+                    "apply": {"type": "boolean", "description": "Write the result into the beam-center fields."},
+                },
+            },
+        },
+    },
 ]
 
 SYSTEM_PROMPT = """You are the assistant inside Voxel, a web app for building and \
@@ -241,7 +315,9 @@ After cropping, build_rsm and regrid must be re-run.
 - Use run_python only for custom analysis or file inspection that the other tools cannot do; \
 keep scripts short and print concise results. Request only the paths you need. \
 If the user declines a run or a path, do not retry it.
-- Keep the final reply short: what you did and the result."""
+- Keep the final reply short: what you did and the result.
+- For questions about what the data looks like, call view_image; for any number (peak position, \
+width, intensity, counts), call analyze_data and quote its values. Say when a statement is only a visual estimate."""
 
 
 _FENCE_RE = re.compile(r"```[^\n`]*\n?(.*?)(?:```|$)", re.S)
@@ -389,10 +465,12 @@ class ChatAssistant:
         actions: dict[str, Callable[..., Any]],
         summary: Callable[[], dict],
         browse_root: Optional[Path] = None,
+        data: Optional[Callable[[], dict]] = None,
     ):
         self.state = state
         self.actions = actions
         self.summary = summary
+        self.data = data
         self.browse_root = browse_root.resolve() if browse_root else None
         self.client = LLMClient()
         self.history: list[dict] = []
@@ -412,10 +490,12 @@ class ChatAssistant:
         state.setdefault("chat_sandbox", self.sandbox.backend or "unavailable")
 
     # ---- UI-facing -------------------------------------------------------
-    def _post(self, role: str, text: str):
+    def _post(self, role: str, text: str, src: Optional[str] = None):
         msg = {"role": role, "text": text}
         if role == "assistant":
             msg["html"] = render_markdown(text)
+        if src:
+            msg["src"] = src
         self.state.chat_messages = list(self.state.chat_messages or []) + [msg]
         self.state.flush()
 
@@ -584,9 +664,9 @@ class ChatAssistant:
         try:
             await loop.run_in_executor(None, self.client.resolve_model)
             self.state.chat_model = f"{self.client.model} @ {self.client.base_url}"
+            pending_images: list[tuple[str, str, str]] = []
             for _ in range(MAX_TOOL_ROUNDS):
-                messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history
-                reply = await loop.run_in_executor(None, self.client.chat, messages, TOOLS)
+                reply = await self._chat_with_images(loop)
                 calls = reply["tool_calls"]
                 entry: dict[str, Any] = {"role": "assistant", "content": reply["content"]}
                 if calls:
@@ -609,6 +689,7 @@ class ChatAssistant:
                         shown = "" if name == "run_python" else json.dumps(args)[:200]
                         self._post("tool", f"\u2699 {name}({shown})")
                         result = await self._call_tool(name, args)
+                    image = result.pop("_image", None) if isinstance(result, dict) else None
                     self.history.append(
                         {
                             "role": "tool",
@@ -616,6 +697,18 @@ class ChatAssistant:
                             "content": json.dumps(result, default=str)[:8000],
                         }
                     )
+                    if image:
+                        pending_images.append((name, result.get("description", ""), image))
+                # Images can't go in tool messages, so attach them as a user turn after all tool results.
+                for name, desc, url in pending_images:
+                    self.history.append({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": f"[Image returned by {name}: {desc}]"},
+                            {"type": "image_url", "image_url": {"url": url}},
+                        ],
+                    })
+                pending_images.clear()
             else:
                 self._post("assistant", "(Stopped: too many tool steps.)")
         except asyncio.CancelledError:
@@ -648,6 +741,18 @@ class ChatAssistant:
                 return await self._tool_run_python(
                     str(args.get("code", "")), args.get("read_paths"), args.get("write_paths")
                 )
+            if name == "view_image":
+                return await self._tool_view_image(str(args.get("source", "view")), args.get("frame_index"))
+            if name == "analyze_data":
+                return await self._tool_analyze(
+                    str(args.get("target", "frame")), args.get("frame_index"),
+                    args.get("n_peaks", 5), args.get("box"),
+                )
+            if name == "find_beam_center":
+                return await self._tool_find_beam_center(
+                    str(args.get("source", "frames_sum")), args.get("frame_index"),
+                    _coerce(args.get("apply", False), bool),
+                )
             return {"error": f"Unknown tool '{name}'."}
         except asyncio.CancelledError:
             raise
@@ -658,6 +763,144 @@ class ChatAssistant:
         result = self.actions[action](*args)
         if inspect.isawaitable(result):
             await result
+
+    # ---- image + analysis tools ------------------------------------------
+    def _messages(self) -> list[dict]:
+        """System prompt + history, keeping image parts only in the most recent image turns."""
+        keep = MAX_IMAGES_IN_CONTEXT
+        out = []
+        for msg in reversed(self.history):
+            content = msg.get("content")
+            if isinstance(content, list) and any(p.get("type") == "image_url" for p in content):
+                if keep > 0:
+                    keep -= 1
+                else:
+                    text = " ".join(p.get("text", "") for p in content if p.get("type") == "text")
+                    msg = {**msg, "content": text + " (image no longer attached)"}
+            out.append(msg)
+        return [{"role": "system", "content": SYSTEM_PROMPT}] + out[::-1]
+
+    def _drop_images(self):
+        for i, msg in enumerate(self.history):
+            content = msg.get("content")
+            if isinstance(content, list):
+                text = " ".join(p.get("text", "") for p in content if p.get("type") == "text")
+                self.history[i] = {**msg, "content": text + " (image could not be sent: the LLM server has image input disabled)"}
+
+    async def _chat_with_images(self, loop):
+        try:
+            return await loop.run_in_executor(None, self.client.chat, self._messages(), TOOLS)
+        except LLMError as exc:
+            if "image" not in str(exc).lower() or not any(isinstance(m.get("content"), list) for m in self.history):
+                raise
+            self._drop_images()
+            self._post("error", "The LLM server rejected the image (image input disabled); continuing without it. "
+                                "Start vLLM with --limit-mm-per-prompt '{\"image\": 4}' to enable it.")
+            return await loop.run_in_executor(None, self.client.chat, self._messages(), TOOLS)
+
+    def _pick_frame(self, data: dict, frame_index) -> tuple[int, Any]:
+        frames = data.get("frames")
+        if not frames:
+            raise ValueError("No detector frames loaded. Run load_data first.")
+        idx = data.get("frame_index", 0) if frame_index is None else int(frame_index)
+        if not 0 <= idx < len(frames):
+            raise ValueError(f"frame_index must be in [0, {len(frames) - 1}]")
+        return idx, frames[idx]
+
+    async def _tool_view_image(self, source: str, frame_index) -> dict:
+        from voxel.app import analysis
+
+        if self.data is None:
+            return {"error": "Data access is not available."}
+        data = self.data()
+        loop = asyncio.get_event_loop()
+        if source == "view":
+            if data.get("view_mode") == "empty":
+                return {"error": "Nothing is displayed yet. Run view_intensity or view_rsm first."}
+            rgb = await self._invoke_result("capture_view")
+            desc = f"snapshot of the current {data.get('view_mode')} view"
+        elif source in ("frame", "frames_max"):
+            if source == "frame":
+                idx, frame = self._pick_frame(data, frame_index)
+                desc = f"detector frame {idx} ({'log' if data['log_view'] else 'linear'} scale, row 0 at top)"
+            else:
+                frames = data.get("frames") or []
+                if not frames:
+                    return {"error": "No detector frames loaded. Run load_data first."}
+                frame = await loop.run_in_executor(None, lambda: analysis.np.max(analysis.np.stack(frames), axis=0))
+                desc = f"per-pixel max over {len(frames)} frames ({'log' if data['log_view'] else 'linear'} scale)"
+            rgb = await loop.run_in_executor(
+                None, analysis.frame_to_rgb, frame, data["log_view"], data["colormap"]
+            )
+            desc += f", {frame.shape[0]}x{frame.shape[1]} px"
+        else:
+            return {"error": "source must be 'view', 'frame' or 'frames_max'"}
+        url = await loop.run_in_executor(None, analysis.encode_jpeg, rgb, MAX_IMAGE_EDGE)
+        self._post("image", desc, src=url)
+        return {"ok": True, "description": desc, "_image": url}
+
+    async def _invoke_result(self, action: str, *args):
+        result = self.actions[action](*args)
+        return await result if inspect.isawaitable(result) else result
+
+    async def _tool_find_beam_center(self, source: str, frame_index, apply: bool) -> dict:
+        import numpy as np
+
+        from voxel.services.beam_center import estimate_beam_center
+
+        if self.data is None:
+            return {"error": "Data access is not available."}
+        data = self.data()
+        frames = data.get("frames") or []
+        if not frames:
+            return {"error": "No detector frames loaded. Run load_data first."}
+        loop = asyncio.get_event_loop()
+        if source == "frame":
+            idx, frame = self._pick_frame(data, frame_index)
+            img, used = frame, f"frame {idx}"
+        else:
+            img = await loop.run_in_executor(None, lambda: np.sum(np.stack(frames), axis=0))
+            used = f"sum of {len(frames)} frames"
+        res = await loop.run_in_executor(None, estimate_beam_center, img)
+        out = {"source": used, **res.as_dict(),
+               "previous_beam_center": {"row": data["beam_center"][0], "col": data["beam_center"][1]}}
+        if not res.reliable:
+            out["warning"] = "Not a clear lock (low contrast or large uncertainty); verify visually before using it."
+        if apply and res.reliable:
+            out["applied"] = (await self._set_parameters(
+                {"exp_bc_h": round(res.row), "exp_bc_w": round(res.col)}
+            ))["applied"]
+        elif apply:
+            out["applied"] = None
+            out["note"] = "Not applied automatically because the result is not reliable; ask the user first."
+        return out
+
+    async def _tool_analyze(self, target: str, frame_index, n_peaks, box) -> dict:
+        from voxel.app import analysis
+
+        if self.data is None:
+            return {"error": "Data access is not available."}
+        data = self.data()
+        loop = asyncio.get_event_loop()
+        n = max(1, min(int(n_peaks or 5), analysis.MAX_PEAKS))
+        if target == "volume":
+            if data.get("volume") is None:
+                return {"error": "No regridded volume. Run build_rsm and regrid first."}
+            fn = lambda: analysis.analyze_volume(data["volume"], data["axes"], data["space"], n, box)  # noqa: E731
+        elif target == "frame":
+            idx, frame = self._pick_frame(data, frame_index)
+            fn = lambda: {"frame_index": idx, **analysis.analyze_frame(frame, n, box, data["beam_center"])}  # noqa: E731
+        elif target == "frames_sum":
+            frames = data.get("frames") or []
+            if not frames:
+                return {"error": "No detector frames loaded. Run load_data first."}
+            fn = lambda: {  # noqa: E731
+                "n_frames": len(frames),
+                **analysis.analyze_frame(analysis.np.sum(analysis.np.stack(frames), axis=0), n, box, data["beam_center"]),
+            }
+        else:
+            return {"error": "target must be 'frame', 'frames_sum' or 'volume'"}
+        return await loop.run_in_executor(None, fn)
 
     def _get_state(self) -> dict:
         return {
@@ -808,7 +1051,13 @@ def build_chat_panel(assistant: ChatAssistant):
                 ),
             ):
                 # m.html is produced by render_markdown(), which escapes all raw HTML.
-                html.Div(v_if="m.html", v_html="m.html", classes="vx-md")
+                with html.Div(v_if="m.src"):
+                    html.Img(
+                        src=("m.src",),
+                        style="display:block; max-width:100%; border-radius:6px; margin-bottom:4px;",
+                    )
+                    html.Span("\U0001F441 {{ m.text }}", style="font-size:0.72rem; color:#6b7385;")
+                html.Div(v_else_if="m.html", v_html="m.html", classes="vx-md")
                 html.Span("{{ m.text }}", v_else=True)
         with html.Div(
             v_if="chat_pending_code",
