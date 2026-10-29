@@ -10,7 +10,7 @@ No VTK / rendering here (proven render-free by AST analysis).
 import yaml
 from pathlib import Path
 
-from voxel.services.backend import RSMDataLoader_ISR, RSMDataloader_CMS, RSMBuilder
+from voxel.services.backend import RSMDataLoader_ISR, RSMDataloader_CMS, RSMDataLoader_CSX, RSMBuilder
 from voxel.services.parsing import (
     _float,
     _ensure_path,
@@ -51,7 +51,31 @@ def _selected_scans_from_state(state, tiff_dir):
     selected = sorted(s for s in requested if s in available)
     return selected or None
 
+def _csx_dark_scans(text):
+    """'d8, d2, d1' -> (int|None, ...); blank entries skip that gain."""
+    parts = [p.strip() for p in str(text or "").split(",")]
+    scans = tuple(int(p) if p and p.lower() != "none" else None for p in parts[:3])
+    return scans if any(s is not None for s in scans) else None
+
+def _load_csx(state):
+    scans = _parse_scan_list(getattr(state, "scan_range", ""))
+    if not scans:
+        raise ValueError("Enter the CSX scan_id(s) to load.")
+    loader = RSMDataLoader_CSX(
+        scans,
+        uri=_ensure_path(getattr(state, "csx_uri", "")) or RSMDataLoader_CSX.TILED_URI,
+        path=_ensure_path(getattr(state, "csx_path", "")) or RSMDataLoader_CSX.TILED_PATH,
+        api_key=_ensure_path(getattr(state, "csx_api_key", "")) or None,
+        energy_offset_eV=_float(getattr(state, "csx_energy_offset", 0.0), 0.0),
+        harmonic=max(1, int(_float(getattr(state, "csx_harmonic", 1), 1))),
+        dark_scans=_csx_dark_scans(getattr(state, "csx_dark_scans", "")),
+    )
+    return loader.load()
+
 def _load_experiment(state, loader_mode):
+    if loader_mode == "CSX":
+        setup, ub, df = _load_csx(state)
+        return setup, ub, df, list(df["intensity"])
     setup_path = Path(_ensure_path(state.setup_path)).expanduser()
     tiff_dir = Path(_ensure_path(state.tiff_dir)).expanduser()
     selected_scans = _selected_scans_from_state(state, str(tiff_dir))

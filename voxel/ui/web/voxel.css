@@ -38,35 +38,8 @@ input[type=checkbox], input[type=radio] { accent-color: #3a7bff; }
 }
 #control_panel button:active:not(:disabled) { background: #d6e4ff; }
 #control_panel button:focus-visible { outline: 2px solid #3a7bff; outline-offset: 1px; }
-#voxel_chat_panel button.vx-primary { background: #3a7bff; border-color: #3a7bff; color: #ffffff; }
-#voxel_chat_panel button.vx-primary:hover { background: #2f6ae6; border-color: #2f6ae6; color: #ffffff; }
 
-/* ---- Markdown in assistant chat bubbles ---- */
-.vx-md { white-space: normal; }
-.vx-md > :first-child { margin-top: 0; }
-.vx-md > :last-child { margin-bottom: 0; }
-.vx-md p { margin: 0 0 8px; }
-.vx-md h3, .vx-md h4, .vx-md h5, .vx-md h6 { margin: 10px 0 6px; color: #0f2a4d; line-height: 1.3; }
-.vx-md h3 { font-size: 1.02rem; }
-.vx-md h4 { font-size: 0.95rem; }
-.vx-md h5, .vx-md h6 { font-size: 0.88rem; }
-.vx-md ul, .vx-md ol { margin: 0 0 8px; padding-left: 20px; }
-.vx-md li { margin: 2px 0; }
-.vx-md code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8em;
-  background: #eef2f8; border: 1px solid #e1e7f0; border-radius: 4px; padding: 0 4px;
-}
-.vx-md pre {
-  margin: 0 0 8px; padding: 8px 10px; background: #1e2430; color: #e6edf7;
-  border-radius: 6px; overflow-x: auto; white-space: pre;
-}
-.vx-md pre code { background: none; border: none; padding: 0; color: inherit; font-size: 0.78rem; }
-.vx-md a { color: #2f6ae6; text-decoration: underline; }
-.vx-md blockquote { margin: 0 0 8px; padding: 2px 10px; border-left: 3px solid #b9cff5; color: #4a5568; }
-.vx-md hr { border: none; border-top: 1px solid #e3e8f0; margin: 10px 0; }
-.vx-md table { border-collapse: collapse; margin: 0 0 8px; font-size: 0.8rem; display: block; overflow-x: auto; }
-.vx-md th, .vx-md td { border: 1px solid #e1e7f0; padding: 3px 8px; text-align: left; }
-.vx-md th { background: #f3f6fb; font-weight: 600; }
+/* Chat panel + assistant button styles live in chat.css. */
 
 #control_panel strong { color: #1e3a5f; font-size: 0.86rem; letter-spacing: 0.02em; }
 #control_panel hr { border: none; border-top: 1px solid #e6e9ef; }

@@ -135,8 +135,8 @@ def analyze_volume(volume: np.ndarray, axes: Sequence[np.ndarray], space: str = 
     """Statistics and brightest peaks of the regridded volume, in axis units (Q or HKL)."""
     a = np.asarray(volume, dtype=np.float64)
     axes = [np.asarray(ax, dtype=np.float64) for ax in axes]
-    names = ("Qx", "Qy", "Qz") if space.lower() == "q" else ("H", "K", "L")
-    unit = "1/Angstrom" if space.lower() == "q" else "r.l.u."
+    names = {"q": ("Qx", "Qy", "Qz"), "hkl": ("H", "K", "L"), "index": ("z", "y", "x")}.get(space.lower(), ("x", "y", "z"))
+    unit = {"q": "1/Angstrom", "hkl": "r.l.u.", "index": "voxels"}.get(space.lower(), "axis units")
     steps = [float(ax[1] - ax[0]) if ax.size > 1 else 0.0 for ax in axes]
     n_peaks = max(1, min(int(n_peaks), MAX_PEAKS))
     peaks = []
@@ -152,7 +152,8 @@ def analyze_volume(volume: np.ndarray, axes: Sequence[np.ndarray], space: str = 
                 names[i]: None if info["fwhm_index"][i] is None else round(info["fwhm_index"][i] * abs(steps[i]), 5)
                 for i in range(3)
             }
-        p["norm"] = round(float(np.sqrt(sum(p[n] ** 2 for n in names))), 5)
+        if space.lower() in ("q", "hkl"):
+            p["norm"] = round(float(np.sqrt(sum(p[n] ** 2 for n in names))), 5)
         peaks.append(p)
     out = {
         "space": space,

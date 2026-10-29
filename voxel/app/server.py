@@ -126,7 +126,7 @@ def create_server():
     # heavy RSM engine (backend -> rsm3d -> xrayutilities), so the shared
     # surface stays import-clean (guarded by tests/test_import_isolation.py).
     # The RSM app pulls these when it builds; a future tomography app won't.
-    from voxel.services.backend import write_rsm_volume_to_vtr_compat, yaml_path
+    from voxel.services.backend import RSMDataLoader_CSX, write_rsm_volume_to_vtr_compat, yaml_path
     from voxel.features.rsm import pipeline as rsm_pipeline
 
     server = get_server(name="voxel_web", client_type="vue3")
@@ -135,7 +135,7 @@ def create_server():
     # Static stylesheet: browser-cached, no per-frame cost.
     server.enable_module({
         "serve": {"voxel_ui": str(Path(__file__).resolve().parent.parent / "ui" / "web")},
-        "styles": ["voxel_ui/voxel.css"],
+        "styles": ["voxel_ui/voxel.css", "voxel_ui/chat.css"],
     })
 
     state.setdefault("current_view", "RSM")
@@ -149,6 +149,13 @@ def create_server():
     # process_hklscan_only flag). Ignored in CMS mode.
     state.setdefault("only_hkl", False)
     state.setdefault("cms_angle_step", 0.50) # range from 0 to 360, default 0.50 (every half-degree)
+    # CSX (tiled) loader
+    state.setdefault("csx_uri", "https://tiled.nsls2.bnl.gov")
+    state.setdefault("csx_path", "csx/raw")
+    state.setdefault("csx_api_key", "")
+    state.setdefault("csx_energy_offset", 0.0)
+    state.setdefault("csx_harmonic", 1)
+    state.setdefault("csx_dark_scans", "")
     # Scan-number selection, parsed from the TIFF filenames. Accepts a single
     # scan ("30") or an inclusive range / list ("17-20, 30"); empty = all.
     # Auto-seeded to the first DEFAULT_FRAME_COUNT frames when a TIFF directory
@@ -1899,6 +1906,13 @@ def create_server():
     # ---------------------------------------------------------------------
     # Pipeline actions
     # ---------------------------------------------------------------------
+    def _apply_csx_build_defaults():
+        kw = RSMDataLoader_CSX.BUILDER_KWARGS
+        state.sample_axes = ", ".join(kw["sample_axes"])
+        state.detector_axes = ", ".join(kw["detector_axes"])
+        state.ub_includes_2pi = bool(kw["ub_includes_2pi"])
+        state.one_based_center = False
+
     async def _do_load_data():
         nonlocal current_setup, current_ub, current_df, current_frames
         nonlocal current_builder, regrid_volume, regrid_axes
@@ -1906,10 +1920,14 @@ def create_server():
         setup_path = Path(_ensure_path(state.setup_path)).expanduser()
         loader_mode = _ensure_path(state.loader_mode).upper() or "CMS"
 
-        if not setup_path.is_file():
+        if loader_mode == "CSX":
+            if not _parse_scan_list(getattr(state, "scan_range", "")):
+                _set_status("Error: Enter the CSX scan_id(s) to load.")
+                return
+        elif not setup_path.is_file():
             _set_status("Error: Missing YAML setup file.")
             return
-        if not tiff_dir.is_dir():
+        elif not tiff_dir.is_dir():
             _set_status("Error: Missing TIFF directory.")
             return
         if loader_mode == "ISR":
@@ -1920,7 +1938,10 @@ def create_server():
 
         loop = asyncio.get_event_loop()
         try:
-            _set_status("Loading experiment and TIFF frames...")
+            _set_status(
+                "Loading CSX scans from tiled..." if loader_mode == "CSX"
+                else "Loading experiment and TIFF frames..."
+            )
             _start_progress("Loading data", ticker=True)
             setup, ub, df, frames = await loop.run_in_executor(
                 None, rsm_pipeline._load_experiment, state, loader_mode
@@ -1944,6 +1965,8 @@ def create_server():
             # Reflect the loaded UB into the editable Build-tab field.
             if ub is not None:
                 state.ub_matrix = _format_ub_matrix(ub)
+            if loader_mode == "CSX":
+                _apply_csx_build_defaults()
 
             phi_angles = (
                 _phi_angles_in_dir_CMS(tiff_dir) if loader_mode == "CMS" else []
@@ -3502,6 +3525,8 @@ def create_server():
     @state.change("loader_mode")
     def _on_loader_mode_change(loader_mode=None, **kwargs):
         rsm_pipeline._populate_from_profile(state, loader_mode)
+        if (_ensure_path(loader_mode).upper() or "CMS") == "CSX":
+            _apply_csx_build_defaults()
 
     # When a TIFF directory is chosen, seed the scan-number range from the
     # filenames so roughly the first DEFAULT_FRAME_COUNT frames are
@@ -3650,24 +3675,21 @@ def create_server():
                 ),
             )
             html.Img(src="logo.png", alt="", style="width:36px; height:36px; flex:none;")
-            with html.Div():
+            with html.Div(style="display:flex; align-items:baseline; gap:10px;"):
                 html.H2(
                     "Voxel",
                     style="margin:0; font-size:1.3rem; font-weight:700; letter-spacing:-0.01em; color:#0f2a4d;",
                 )
-                html.P(
-                    "Data Processing, Reconstruction, and Visualisation for 3D Reciprocal Space Maps and Tomography.",
-                    style="margin:0; font-size:0.82rem; color:#6b7385;",
+                html.Span(
+                    "-> 3D RSM",
+                    style="font-size:1.05rem; font-weight:600; color:#3a7bff;",
                 )
             html.Button(
-                "\U0001F4AC Assistant",
+                "\U0001F4AC Ask Assistant",
                 click="chat_open = !chat_open",
-                title="Chat with the LLM assistant",
-                classes="vx-header-btn",
-                style=(
-                    "`margin-left:auto; padding:7px 14px; cursor:pointer; "
-                    "${chat_open ? 'background:#e4edff; border-color:#3a7bff;' : ''}`",
-                ),
+                title="Chat with the AI assistant",
+                classes=("chat_open ? 'vx-assistant-btn vx-assistant-btn--open' : 'vx-assistant-btn'",),
+                style="margin-left:auto;",
             )
             # with html.Div(  # right-aligned view selector buttons
             #     style=(

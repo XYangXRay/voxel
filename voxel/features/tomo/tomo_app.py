@@ -42,6 +42,7 @@ from vtkmodules.vtkRenderingCore import (
     vtkVolume, # the actor type for volume rendering
     vtkVolumeProperty, # holds the properties of the volume rendering (color, opacity, shading, etc.)
     vtkImageSlice,
+    vtkWindowToImageFilter,  # reads the rendered view back for the assistant's snapshots
 )
 from vtkmodules.vtkRenderingVolumeOpenGL2 import vtkSmartVolumeMapper # the GPU-accelerated volume mapper that does the actual rendering of the 3D data
 from vtkmodules.vtkRenderingImage import vtkImageResliceMapper # maps a 3D volume to a 2D slice plane
@@ -58,6 +59,8 @@ from voxel.features.tomo import ui as tomo_ui
 from voxel.features.tomo.feature import TomographyFeature
 from voxel.features.tomo import pipeline as tomo_pipeline
 from voxel.ui.assets import install_favicon
+from voxel.app.assistant import ChatAssistant, build_chat_panel
+from voxel.features.tomo.assistant import TOMO_PROFILE, make_tomo_handlers
 
 
 def create_tomo_server():
@@ -221,6 +224,11 @@ def create_tomo_server():
     server = get_server(name="tomo_app")
     state, ctrl = server.state, server.controller
     install_favicon(server, "Voxel · Tomography")
+    # Chat panel / assistant button styles (static, browser-cached).
+    server.enable_module({
+        "serve": {"voxel_ui": str(Path(__file__).resolve().parents[2] / "ui" / "web")},
+        "styles": ["voxel_ui/chat.css"],
+    })
 
     state.drawer_split = 0.5  # fraction of drawer height given to the Pipeline section
 
@@ -1341,6 +1349,91 @@ def create_tomo_server():
         finally:
             state.tomo_recon_running = False
 
+    # ---- LLM chat assistant ----------------------------------------------
+    def _chat_summary():
+        shown = _pipeline_io.get("shown")
+        return {
+            "data_loaded": bool(state.loaded),
+            "data_path": state.tiff_path or None,
+            "data_kind": _pipeline_io.get("loaded_kind"),
+            "dims_xyz": [state.tomo_dim_x, state.tomo_dim_y, state.tomo_dim_z],
+            "angles": state.tomo_angle_source or None,
+            "n_pipeline_blocks": len(state.pipeline or []),
+            "selected_block": state.selected_op_id,
+            "has_reconstruction": bool(shown is not None and shown.recon is not None),
+            "view": "3D volume" if state.tomo_volume_visible else (
+                f"2D {state.tomo_stack_kind} viewer" if state.tomo_projection_view else "empty"),
+            "frame": [state.tomo_projection_index, state.tomo_projection_max] if state.tomo_projection_view else None,
+            "last_error": state.tomo_recon_error or None,
+            "volume_shown": bool(state.tomo_volume_visible),
+        }
+
+    def _chat_capture_view():
+        render_window.Render()
+        w2i = vtkWindowToImageFilter()
+        w2i.SetInput(render_window)
+        w2i.SetInputBufferTypeToRGB()
+        w2i.ReadFrontBufferOff()
+        w2i.Update()
+        img = w2i.GetOutput()
+        w, h, _ = img.GetDimensions()
+        arr = numpy_support.vtk_to_numpy(img.GetPointData().GetScalars()).reshape(h, w, -1)
+        return np.ascontiguousarray(arr[::-1, :, :3])
+
+    def _chat_data():
+        shown = _pipeline_io.get("shown")
+        vol = None
+        if shown is not None:
+            vol = shown.recon if shown.recon is not None else (
+                shown.prj if _pipeline_io.get("loaded_kind") == "volume" else None)
+        axes = None
+        if vol is not None:
+            vol = np.asarray(vol)
+            axes = [np.arange(n, dtype=float) for n in vol.shape]
+        return {
+            "frames": _tilt_stack,
+            "frame_kind": "z-slice" if state.tomo_stack_kind == "slice" else "projection",
+            "volume": vol,
+            "axes": axes,
+            "space": "index",
+            "frame_index": int(state.tomo_projection_index or 0),
+            "beam_center": None,
+            "log_view": False,
+            "colormap": state.colormap or "gray",
+            "view_mode": "3D volume" if state.tomo_volume_visible else (
+                f"{state.tomo_stack_kind} viewer" if state.tomo_projection_view else "empty"),
+        }
+
+    async def _chat_reconstruct():
+        await tomo_reconstruct()
+        return state.tomo_recon_error or "Reconstruction finished."
+
+    def _chat_run_pipeline():
+        state.tomo_recon_error = tomo_run_pipeline() or ""
+        return state.tomo_recon_error or "Pipeline ran (up to Reconstruct)."
+
+    def _chat_reset_camera():
+        renderer.ResetCamera()
+        _view_update()
+
+    def _chat_status():
+        return {"error": state.tomo_recon_error} if state.tomo_recon_error else {"pipeline": _chat_summary()}
+
+    assistant = ChatAssistant(
+        state,
+        actions={
+            "run_pipeline": _chat_run_pipeline,
+            "reconstruct": _chat_reconstruct,
+            "clear_pipeline": lambda: ctrl.tomo_clear_pipeline(),
+            "reset_camera": _chat_reset_camera,
+            "capture_view": _chat_capture_view,
+        },
+        summary=_chat_summary,
+        data=_chat_data,
+        profile=TOMO_PROFILE,
+        handlers=make_tomo_handlers(state, ctrl, _chat_status),
+    )
+
 
     ######
     # UI #
@@ -1348,7 +1441,7 @@ def create_tomo_server():
     # File menu items call app-level handlers (open/save), every other op appends a
     # pipeline block via ctrl.tomo_add_op 
     with SinglePageWithDrawerLayout(server) as layout:
-        layout.title.set_text("Tomography Viewer")
+        layout.title.set_text("Voxel -> Tomography")
 
         with layout.toolbar:
             v3.VSpacer()
@@ -1386,6 +1479,13 @@ def create_tomo_server():
                                 click=_menu_click(op),
                                 **tomo_ui.viz_item_props(op),
                             )
+            html.Button(
+                "\U0001F4AC Ask Assistant",
+                click="chat_open = !chat_open",
+                title="Chat with the AI assistant",
+                classes=("chat_open ? 'vx-assistant-btn vx-assistant-btn--open' : 'vx-assistant-btn'",),
+                style="margin:0 12px 0 8px;",
+            )
 
         with layout.drawer as drawer:
             drawer.width = 360
@@ -1440,6 +1540,7 @@ def create_tomo_server():
                 )
                 ctrl.view_update = view.update
                 ctrl.view_reset_camera = view.reset_camera
+                build_chat_panel(assistant)
                 with v3.VBtnToggle(
                     v_show="tomo_has_volume",
                     v_model=("tomo_volume_mode",),

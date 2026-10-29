@@ -32,6 +32,7 @@ _rsm3d = importlib.import_module("rsm3d.rsm3d")
 
 RSMDataLoader_ISR = _data_io.RSMDataLoader_ISR
 RSMDataloader_CMS = _data_io.RSMDataloader_CMS
+RSMDataLoader_CSX = _data_io.RSMDataLoader_CSX
 write_rsm_volume_to_vtr = _data_io.write_rsm_volume_to_vtr
 RSMBuilder = _rsm3d.RSMBuilder
 
@@ -185,6 +186,7 @@ __all__ = (
     "PACKAGE_PATH",
     "RSMDataLoader_ISR",
     "RSMDataloader_CMS",
+    "RSMDataLoader_CSX",
     "write_rsm_volume_to_vtr",
     "write_rsm_volume_to_vtr_compat",
     "RSMBuilder",

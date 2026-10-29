@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -37,13 +38,16 @@ _REVOKE_CMD_RE = re.compile(r"^/revoke\s+(.+?)\s*$")
 # key -> (type, description). Only these keys may be written by the assistant.
 PARAMS: dict[str, tuple[type, str]] = {
     # Data
-    "loader_mode": (str, "Beamline loader: 'CMS' or 'ISR'"),
+    "loader_mode": (str, "Beamline loader: 'CMS', 'ISR' or 'CSX' (NSLS-II tiled; scan_range = scan_id(s))"),
     "tiff_dir": (str, "Directory containing the detector TIFF frames"),
     "spec_path": (str, "SPEC file path (ISR only)"),
     "setup_path": (str, "YAML setup/profile file"),
     "scan_range": (str, "Scans to load, e.g. '17-20, 30'; blank = all"),
     "only_hkl": (bool, "ISR only: load only HKL scans"),
     "cms_angle_step": (float, "CMS angle step in degrees (0-360)"),
+    "csx_energy_offset": (float, "CSX: eV added to pgm_energy_setpoint"),
+    "csx_harmonic": (int, "CSX: photon energy harmonic (3 for lambda/3)"),
+    "csx_dark_scans": (str, "CSX: dark scan_ids for gain 8, 2, 1, e.g. '101, 102, 103'"),
     "exp_distance": (float, "Sample-detector distance (m)"),
     "exp_pitch": (float, "Detector pixel pitch (m)"),
     "exp_det_h": (int, "Detector height (px)"),
@@ -130,187 +134,131 @@ STEPS = {
 LAYERS = ["volume", "outline", "coords", "world_axes", "phi0",
           "slice_x", "slice_y", "slice_z", "cylinder", "sphere"]
 
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_state",
-            "description": "Return pipeline progress (data loaded / built / regridded / displayed) and all current parameter values.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "set_parameters",
-            "description": "Set one or more UI parameters. Allowed keys:\n"
-            + "\n".join(f"- {k} ({t.__name__}): {d}" for k, (t, d) in PARAMS.items()),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "params": {
-                        "type": "object",
-                        "description": "Mapping of parameter key to new value.",
-                    }
-                },
-                "required": ["params"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_step",
-            "description": "Run one workflow step and wait for it to finish. Steps:\n"
-            + "\n".join(f"- {k}: {d}" for k, d in STEPS.items()),
-            "parameters": {
-                "type": "object",
-                "properties": {"step": {"type": "string", "enum": list(STEPS)}},
-                "required": ["step"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "set_layer_visibility",
-            "description": "Show or hide a scene layer (slices/cylinder/sphere need a displayed volume).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "layer": {"type": "string", "enum": LAYERS},
-                    "visible": {"type": "boolean"},
-                },
-                "required": ["layer", "visible"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_directory",
-            "description": "List files and sub-directories of a directory (to find TIFF folders, SPEC or YAML files).",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_python",
-            "description": (
-                "Run a Python script in an OS sandbox using the app's environment (numpy, scipy, "
-                "pandas, h5py, tifffile, matplotlib, xrayutilities, voxel ...). The sandbox has no "
-                "network and no file access except a private scratch dir (the cwd; save outputs "
-                "there). To read or write any other file/folder, list it in read_paths/write_paths "
-                "(absolute paths); the user must approve the code and each path. Returns stdout/stderr, "
-                "exit code and scratch_dir. It cannot access live app state."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "code": {"type": "string", "description": "Python source to run."},
-                    "read_paths": {
-                        "type": "array", "items": {"type": "string"},
-                        "description": "Absolute files/folders the code needs to read.",
-                    },
-                    "write_paths": {
-                        "type": "array", "items": {"type": "string"},
-                        "description": "Absolute files/folders the code needs to write (outside scratch).",
-                    },
-                },
-                "required": ["code"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "view_image",
-            "description": (
-                "Look at the data: attaches an image for you to inspect visually. source='view' is a "
-                "snapshot of the current 3D view (or intensity viewer); source='frame' renders one "
-                "detector frame (log scale, row 0 at top); source='frames_max' renders the per-pixel max "
-                "over all loaded frames. Visual estimates of positions are approximate; use analyze_data "
-                "for exact numbers."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "enum": ["view", "frame", "frames_max"]},
-                    "frame_index": {"type": "integer", "description": "Frame for source='frame' (default: frame shown in the viewer)."},
-                },
-                "required": ["source"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "analyze_data",
-            "description": (
-                "Exact quantitative analysis of data loaded in the app: statistics (min/max/mean/median/"
-                "percentiles/sum, saturation hint), the brightest peaks with position, background-"
-                "subtracted centroid, FWHM and integrated intensity, and optional box integration. "
-                "target='frame' (pixels: row, col), 'frames_sum' (sum over all frames), or 'volume' "
-                "(regridded RSM in Qx/Qy/Qz or H/K/L units)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "enum": ["frame", "frames_sum", "volume"]},
-                    "frame_index": {"type": "integer", "description": "Frame for target='frame' (default: frame shown in the viewer)."},
-                    "n_peaks": {"type": "integer", "description": "Number of peaks to report (1-20, default 5)."},
-                    "box": {
-                        "type": "array",
-                        "description": (
-                            "Optional integration box. frame: [row_min, row_max, col_min, col_max] in pixels. "
-                            "volume: [[x_min, x_max], [y_min, y_max], [z_min, z_max]] in axis units."
-                        ),
-                    },
-                },
-                "required": ["target"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "find_beam_center",
-            "description": (
-                "Estimate the beam center (center of the SAXS/WAXS scattering rings) from the loaded "
-                "detector data by maximizing ring concentricity. Works with partial rings, gaps, a beam "
-                "stop, and centers outside the detector. Returns row/col (pixels, row 0 at top), "
-                "'reliable' (based on how sharply the fit locks), uncertainty and ring radii. With "
-                "apply=true a reliable result is written into the beam-center fields (exp_bc_h/exp_bc_w)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "enum": ["frames_sum", "frame"],
-                               "description": "frames_sum (default, best signal) or a single frame."},
-                    "frame_index": {"type": "integer"},
-                    "apply": {"type": "boolean", "description": "Write the result into the beam-center fields."},
-                },
-            },
-        },
-    },
-]
 
-SYSTEM_PROMPT = """You are the assistant inside Voxel, a web app for building and \
-visualizing 3D X-ray reciprocal space maps (RSM).
-Workflow: set data parameters -> run_step load_data -> (optional view_intensity) \
--> build_rsm -> regrid -> view_rsm -> adjust view/analysis -> export.
-Rules:
+def _fn(name: str, description: str, properties: Optional[dict] = None, required: Optional[list] = None) -> dict:
+    params: dict[str, Any] = {"type": "object", "properties": properties or {}}
+    if required:
+        params["required"] = required
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": params}}
+
+
+@dataclass
+class AssistantProfile:
+    """What the assistant may do in one app (RSM, tomography, ...)."""
+
+    name: str
+    system_prompt: str
+    params: dict  # key -> (type, description); the only state keys the assistant may write
+    steps: dict  # run_step name -> description; callables come from ChatAssistant.actions
+    layers: list = field(default_factory=list)
+    priority_keys: tuple = ()  # applied first: their observers re-seed other fields
+    refresh_keys: frozenset = frozenset()  # trigger actions["refresh_rendering"] when a volume is shown
+    slice_prefixes: tuple = ()  # trigger actions["update_slices"] when a volume is shown
+    tools: tuple = ("get_state", "set_parameters", "run_step", "list_directory", "run_python",
+                    "view_image", "analyze_data")
+    extra_tools: list = field(default_factory=list)  # schemas handled by ChatAssistant.handlers
+    view_image_desc: str = ""
+    view_sources: tuple = ("view", "frame", "frames_max")
+    analyze_desc: str = ""
+    analyze_targets: tuple = ("frame", "frames_sum", "volume")
+
+
+def build_tools(p: AssistantProfile) -> list:
+    specs = {
+        "get_state": _fn(
+            "get_state",
+            "Return pipeline progress and all current parameter values.",
+        ),
+        "set_parameters": _fn(
+            "set_parameters",
+            "Set one or more UI parameters. Allowed keys:\n"
+            + "\n".join(f"- {k} ({t.__name__}): {d}" for k, (t, d) in p.params.items()),
+            {"params": {"type": "object", "description": "Mapping of parameter key to new value."}},
+            ["params"],
+        ),
+        "run_step": _fn(
+            "run_step",
+            "Run one workflow step and wait for it to finish. Steps:\n"
+            + "\n".join(f"- {k}: {d}" for k, d in p.steps.items()),
+            {"step": {"type": "string", "enum": list(p.steps)}},
+            ["step"],
+        ),
+        "set_layer_visibility": _fn(
+            "set_layer_visibility",
+            "Show or hide a scene layer (slices/cylinder/sphere need a displayed volume).",
+            {"layer": {"type": "string", "enum": list(p.layers)}, "visible": {"type": "boolean"}},
+            ["layer", "visible"],
+        ),
+        "list_directory": _fn(
+            "list_directory",
+            "List files and sub-directories of a directory (to locate data files).",
+            {"path": {"type": "string"}},
+            ["path"],
+        ),
+        "run_python": _fn(
+            "run_python",
+            "Run a Python script in an OS sandbox using the app's environment (numpy, scipy, "
+            "pandas, h5py, tifffile, matplotlib, voxel ...). The sandbox has no network and no file "
+            "access except a private scratch dir (the cwd; save outputs there). To read or write any "
+            "other file/folder, list it in read_paths/write_paths (absolute paths); the user must "
+            "approve the code and each path. Returns stdout/stderr, exit code and scratch_dir. It "
+            "cannot access live app state.",
+            {
+                "code": {"type": "string", "description": "Python source to run."},
+                "read_paths": {"type": "array", "items": {"type": "string"},
+                               "description": "Absolute files/folders the code needs to read."},
+                "write_paths": {"type": "array", "items": {"type": "string"},
+                                "description": "Absolute files/folders the code needs to write (outside scratch)."},
+            },
+            ["code"],
+        ),
+        "view_image": _fn(
+            "view_image",
+            p.view_image_desc,
+            {
+                "source": {"type": "string", "enum": list(p.view_sources)},
+                "frame_index": {"type": "integer", "description": "Frame for source='frame' (default: the frame shown)."},
+            },
+            ["source"],
+        ),
+        "analyze_data": _fn(
+            "analyze_data",
+            p.analyze_desc,
+            {
+                "target": {"type": "string", "enum": list(p.analyze_targets)},
+                "frame_index": {"type": "integer", "description": "Frame for target='frame' (default: the frame shown)."},
+                "n_peaks": {"type": "integer", "description": "Number of peaks to report (1-20, default 5)."},
+                "box": {
+                    "type": "array",
+                    "description": (
+                        "Optional integration box. frame: [row_min, row_max, col_min, col_max] in pixels. "
+                        "volume: [[min, max], [min, max], [min, max]] along the volume's three axes, in axis units."
+                    ),
+                },
+            },
+            ["target"],
+        ),
+        "find_beam_center": _fn(
+            "find_beam_center",
+            "Estimate the beam center (center of the SAXS/WAXS scattering rings) from the loaded "
+            "detector data by maximizing ring concentricity. Works with partial rings, gaps, a beam "
+            "stop, and centers outside the detector. Returns row/col (pixels, row 0 at top), "
+            "'reliable' (based on how sharply the fit locks), uncertainty and ring radii. With "
+            "apply=true a reliable result is written into the beam-center fields (exp_bc_h/exp_bc_w).",
+            {
+                "source": {"type": "string", "enum": ["frames_sum", "frame"],
+                           "description": "frames_sum (default, best signal) or a single frame."},
+                "frame_index": {"type": "integer"},
+                "apply": {"type": "boolean", "description": "Write the result into the beam-center fields."},
+            },
+        ),
+    }
+    return [specs[name] for name in p.tools] + list(p.extra_tools)
+
+
+_COMMON_RULES = """
 - Use tools to act; do not just describe what the user should click.
 - Call get_state first if you are unsure what has already been done.
-- After each run_step, read the returned status; stop and report if it contains an error.
-- To crop to the selected ROI: run_step crop_from_roi directly (data must be loaded). Do NOT set crop_* \
-parameters unless the user gives explicit pixel bounds, and never run load_data afterwards (reloading discards the crop). \
-After cropping, build_rsm and regrid must be re-run.
 - Only use parameter keys listed in set_parameters. Use list_directory to locate files rather than guessing paths.
 - Use run_python only for custom analysis or file inspection that the other tools cannot do; \
 keep scripts short and print concise results. Request only the paths you need. \
@@ -318,6 +266,44 @@ If the user declines a run or a path, do not retry it.
 - Keep the final reply short: what you did and the result.
 - For questions about what the data looks like, call view_image; for any number (peak position, \
 width, intensity, counts), call analyze_data and quote its values. Say when a statement is only a visual estimate."""
+
+SYSTEM_PROMPT = """You are the assistant inside Voxel, a web app for building and \
+visualizing 3D X-ray reciprocal space maps (RSM).
+Workflow: set data parameters -> run_step load_data -> (optional view_intensity) \
+-> build_rsm -> regrid -> view_rsm -> adjust view/analysis -> export.
+Rules:
+- After each run_step, read the returned status; stop and report if it contains an error.
+- To crop to the selected ROI: run_step crop_from_roi directly (data must be loaded). Do NOT set crop_* \
+parameters unless the user gives explicit pixel bounds, and never run load_data afterwards (reloading discards the crop). \
+After cropping, build_rsm and regrid must be re-run.""" + _COMMON_RULES
+
+RSM_PROFILE = AssistantProfile(
+    name="rsm",
+    system_prompt=SYSTEM_PROMPT,
+    params=PARAMS,
+    steps=STEPS,
+    layers=LAYERS,
+    priority_keys=_PRIORITY_KEYS,
+    refresh_keys=frozenset(_REFRESH_KEYS),
+    slice_prefixes=_SLICE_PREFIXES,
+    tools=("get_state", "set_parameters", "run_step", "set_layer_visibility", "list_directory",
+           "run_python", "view_image", "analyze_data", "find_beam_center"),
+    view_image_desc=(
+        "Look at the data: attaches an image for you to inspect visually. source='view' is a "
+        "snapshot of the current 3D view (or intensity viewer); source='frame' renders one "
+        "detector frame (log scale, row 0 at top); source='frames_max' renders the per-pixel max "
+        "over all loaded frames. Visual estimates of positions are approximate; use analyze_data "
+        "for exact numbers."
+    ),
+    analyze_desc=(
+        "Exact quantitative analysis of data loaded in the app: statistics (min/max/mean/median/"
+        "percentiles/sum, saturation hint), the brightest peaks with position, background-"
+        "subtracted centroid, FWHM and integrated intensity, and optional box integration. "
+        "target='frame' (pixels: row, col), 'frames_sum' (sum over all frames), or 'volume' "
+        "(regridded RSM in Qx/Qy/Qz or H/K/L units)."
+    ),
+)
+TOOLS = build_tools(RSM_PROFILE)
 
 
 _FENCE_RE = re.compile(r"```[^\n`]*\n?(.*?)(?:```|$)", re.S)
@@ -466,11 +452,17 @@ class ChatAssistant:
         summary: Callable[[], dict],
         browse_root: Optional[Path] = None,
         data: Optional[Callable[[], dict]] = None,
+        profile: Optional[AssistantProfile] = None,
+        handlers: Optional[dict[str, Callable[[dict], Any]]] = None,
     ):
         self.state = state
         self.actions = actions
         self.summary = summary
         self.data = data
+        self.profile = profile or RSM_PROFILE
+        self.tools = build_tools(self.profile)
+        # App-specific tools (profile.extra_tools): name -> fn(args) returning a dict (sync or async).
+        self.handlers = handlers or {}
         self.browse_root = browse_root.resolve() if browse_root else None
         self.client = LLMClient()
         self.history: list[dict] = []
@@ -731,8 +723,8 @@ class ChatAssistant:
                 return await self._run_step(str(args.get("step", "")))
             if name == "set_layer_visibility":
                 layer = str(args.get("layer", ""))
-                if layer not in LAYERS:
-                    return {"error": f"Unknown layer '{layer}'. Use one of {LAYERS}."}
+                if layer not in self.profile.layers:
+                    return {"error": f"Unknown layer '{layer}'. Use one of {self.profile.layers}."}
                 await self._invoke("set_layer_visibility", layer, _coerce(args.get("visible", True), bool))
                 return {"ok": True, "pipeline": self.summary()}
             if name == "list_directory":
@@ -753,6 +745,9 @@ class ChatAssistant:
                     str(args.get("source", "frames_sum")), args.get("frame_index"),
                     _coerce(args.get("apply", False), bool),
                 )
+            if name in self.handlers:
+                result = await self._maybe_await(self.handlers[name](args))
+                return result if isinstance(result, dict) else {"result": result}
             return {"error": f"Unknown tool '{name}'."}
         except asyncio.CancelledError:
             raise
@@ -778,7 +773,7 @@ class ChatAssistant:
                     text = " ".join(p.get("text", "") for p in content if p.get("type") == "text")
                     msg = {**msg, "content": text + " (image no longer attached)"}
             out.append(msg)
-        return [{"role": "system", "content": SYSTEM_PROMPT}] + out[::-1]
+        return [{"role": "system", "content": self.profile.system_prompt}] + out[::-1]
 
     def _drop_images(self):
         for i, msg in enumerate(self.history):
@@ -789,19 +784,25 @@ class ChatAssistant:
 
     async def _chat_with_images(self, loop):
         try:
-            return await loop.run_in_executor(None, self.client.chat, self._messages(), TOOLS)
+            return await loop.run_in_executor(None, self.client.chat, self._messages(), self.tools)
         except LLMError as exc:
             if "image" not in str(exc).lower() or not any(isinstance(m.get("content"), list) for m in self.history):
                 raise
             self._drop_images()
             self._post("error", "The LLM server rejected the image (image input disabled); continuing without it. "
                                 "Start vLLM with --limit-mm-per-prompt '{\"image\": 4}' to enable it.")
-            return await loop.run_in_executor(None, self.client.chat, self._messages(), TOOLS)
+            return await loop.run_in_executor(None, self.client.chat, self._messages(), self.tools)
+
+    @staticmethod
+    def _frames(data: dict):
+        """Frame stack (list of 2D arrays or a 3D array), or None if nothing is loaded."""
+        frames = data.get("frames")
+        return frames if frames is not None and len(frames) else None
 
     def _pick_frame(self, data: dict, frame_index) -> tuple[int, Any]:
-        frames = data.get("frames")
-        if not frames:
-            raise ValueError("No detector frames loaded. Run load_data first.")
+        frames = self._frames(data)
+        if frames is None:
+            raise ValueError("No frames loaded yet.")
         idx = data.get("frame_index", 0) if frame_index is None else int(frame_index)
         if not 0 <= idx < len(frames):
             raise ValueError(f"frame_index must be in [0, {len(frames) - 1}]")
@@ -816,19 +817,20 @@ class ChatAssistant:
         loop = asyncio.get_event_loop()
         if source == "view":
             if data.get("view_mode") == "empty":
-                return {"error": "Nothing is displayed yet. Run view_intensity or view_rsm first."}
+                return {"error": "Nothing is displayed yet."}
             rgb = await self._invoke_result("capture_view")
             desc = f"snapshot of the current {data.get('view_mode')} view"
         elif source in ("frame", "frames_max"):
+            kind = data.get("frame_kind", "detector frame")
             if source == "frame":
                 idx, frame = self._pick_frame(data, frame_index)
-                desc = f"detector frame {idx} ({'log' if data['log_view'] else 'linear'} scale, row 0 at top)"
+                desc = f"{kind} {idx} ({'log' if data['log_view'] else 'linear'} scale, row 0 at top)"
             else:
-                frames = data.get("frames") or []
-                if not frames:
-                    return {"error": "No detector frames loaded. Run load_data first."}
-                frame = await loop.run_in_executor(None, lambda: analysis.np.max(analysis.np.stack(frames), axis=0))
-                desc = f"per-pixel max over {len(frames)} frames ({'log' if data['log_view'] else 'linear'} scale)"
+                frames = self._frames(data)
+                if frames is None:
+                    return {"error": "No frames loaded yet."}
+                frame = await loop.run_in_executor(None, lambda: analysis.np.max(analysis.np.stack(list(frames)), axis=0))
+                desc = f"per-pixel max over {len(frames)} {kind}s ({'log' if data['log_view'] else 'linear'} scale)"
             rgb = await loop.run_in_executor(
                 None, analysis.frame_to_rgb, frame, data["log_view"], data["colormap"]
             )
@@ -851,15 +853,15 @@ class ChatAssistant:
         if self.data is None:
             return {"error": "Data access is not available."}
         data = self.data()
-        frames = data.get("frames") or []
-        if not frames:
+        frames = self._frames(data)
+        if frames is None:
             return {"error": "No detector frames loaded. Run load_data first."}
         loop = asyncio.get_event_loop()
         if source == "frame":
             idx, frame = self._pick_frame(data, frame_index)
             img, used = frame, f"frame {idx}"
         else:
-            img = await loop.run_in_executor(None, lambda: np.sum(np.stack(frames), axis=0))
+            img = await loop.run_in_executor(None, lambda: np.sum(np.stack(list(frames)), axis=0))
             used = f"sum of {len(frames)} frames"
         res = await loop.run_in_executor(None, estimate_beam_center, img)
         out = {"source": used, **res.as_dict(),
@@ -883,42 +885,50 @@ class ChatAssistant:
         data = self.data()
         loop = asyncio.get_event_loop()
         n = max(1, min(int(n_peaks or 5), analysis.MAX_PEAKS))
+        bc = data.get("beam_center")
         if target == "volume":
             if data.get("volume") is None:
-                return {"error": "No regridded volume. Run build_rsm and regrid first."}
+                return {"error": "No 3D volume available yet."}
             fn = lambda: analysis.analyze_volume(data["volume"], data["axes"], data["space"], n, box)  # noqa: E731
         elif target == "frame":
             idx, frame = self._pick_frame(data, frame_index)
-            fn = lambda: {"frame_index": idx, **analysis.analyze_frame(frame, n, box, data["beam_center"])}  # noqa: E731
+            fn = lambda: {"frame_index": idx, **analysis.analyze_frame(frame, n, box, bc)}  # noqa: E731
         elif target == "frames_sum":
-            frames = data.get("frames") or []
-            if not frames:
-                return {"error": "No detector frames loaded. Run load_data first."}
+            frames = self._frames(data)
+            if frames is None:
+                return {"error": "No frames loaded yet."}
             fn = lambda: {  # noqa: E731
                 "n_frames": len(frames),
-                **analysis.analyze_frame(analysis.np.sum(analysis.np.stack(frames), axis=0), n, box, data["beam_center"]),
+                **analysis.analyze_frame(analysis.np.sum(analysis.np.stack(list(frames)), axis=0), n, box, bc),
             }
         else:
             return {"error": "target must be 'frame', 'frames_sum' or 'volume'"}
         return await loop.run_in_executor(None, fn)
 
     def _get_state(self) -> dict:
-        return {
+        out = {
             "pipeline": self.summary(),
-            "params": {k: getattr(self.state, k, None) for k in PARAMS},
-            "recent_status": list(self.state.status_log or [])[-5:],
+            "params": {k: getattr(self.state, k, None) for k in self.profile.params},
         }
+        if self.state.status_log is not None:
+            out["recent_status"] = list(self.state.status_log or [])[-5:]
+        return out
+
+    @staticmethod
+    async def _maybe_await(value):
+        return await value if inspect.isawaitable(value) else value
 
     async def _set_parameters(self, params: dict) -> dict:
         if not isinstance(params, dict):
             return {"error": "params must be an object"}
-        unknown = [k for k in params if k not in PARAMS]
+        prof = self.profile
+        unknown = [k for k in params if k not in prof.params]
         applied, errors = {}, {}
-        ordered = [k for k in _PRIORITY_KEYS if k in params] + [
-            k for k in params if k in PARAMS and k not in _PRIORITY_KEYS
+        ordered = [k for k in prof.priority_keys if k in params] + [
+            k for k in params if k in prof.params and k not in prof.priority_keys
         ]
         for key in ordered:
-            typ = PARAMS[key][0]
+            typ = prof.params[key][0]
             try:
                 value = _coerce(params[key], typ)
             except (TypeError, ValueError) as exc:
@@ -931,9 +941,11 @@ class ChatAssistant:
             self.state.flush()
             applied[key] = value
         if self.summary().get("volume_shown"):
-            if _REFRESH_KEYS & applied.keys():
+            if prof.refresh_keys & applied.keys() and "refresh_rendering" in self.actions:
                 await self._invoke("refresh_rendering")
-            elif any(k.startswith(_SLICE_PREFIXES) for k in applied):
+            elif prof.slice_prefixes and "update_slices" in self.actions and any(
+                k.startswith(prof.slice_prefixes) for k in applied
+            ):
                 await self._invoke("update_slices")
         out: dict[str, Any] = {"applied": applied}
         if unknown:
@@ -943,12 +955,17 @@ class ChatAssistant:
         return out
 
     async def _run_step(self, step: str) -> dict:
-        if step not in STEPS:
-            return {"error": f"Unknown step '{step}'. Use one of {list(STEPS)}."}
+        steps = self.profile.steps
+        if step not in steps:
+            return {"error": f"Unknown step '{step}'. Use one of {list(steps)}."}
         before = len(self.state.status_log or [])
-        await self._invoke(step)
-        new_status = list(self.state.status_log or [])[before:]
-        return {"status": new_status[-6:], "pipeline": self.summary()}
+        result = await self._invoke_result(step)
+        out: dict[str, Any] = {"pipeline": self.summary()}
+        if self.state.status_log is not None:
+            out["status"] = list(self.state.status_log or [])[before:][-6:]
+        if result is not None:
+            out["result"] = result
+        return out
 
     def _list_directory(self, path: str) -> dict:
         target = Path(os.path.expanduser(path or "~")).resolve()
@@ -1000,7 +1017,7 @@ def build_chat_panel(assistant: ChatAssistant):
         id="voxel_chat_panel",
         v_show="chat_open",
         style=(
-            "position:fixed; right:24px; bottom:24px; z-index:900; "
+            "position:fixed; right:24px; bottom:24px; z-index:1100; "
             "width:400px; max-width:calc(100vw - 16px); height:520px; max-height:calc(100vh - 16px); "
             "min-width:280px; min-height:240px; resize:both; "
             "display:flex; flex-direction:column; background:#ffffff; color:#1f2633; "

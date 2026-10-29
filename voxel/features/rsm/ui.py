@@ -47,23 +47,40 @@ def build_tabs(ctx):
         with html.Select(v_model=("loader_mode", ""), style=_inp):
             html.Option("CMS", value="CMS")
             html.Option("ISR", value="ISR")
+            html.Option("CSX (tiled)", value="CSX")
 
-        html.Label("TIFF directory", style=_lbl)
-        html.Input(
-            v_model=("tiff_dir", ""),
-            placeholder="Select a TIFF directory",
-            readonly=True,
-            click=(_fb_open, "['tiff_dir', 'dir']"),
-            style=_inp + " cursor:pointer;",
-        )
+        with html.Div(v_show="loader_mode !== 'CSX'"):
+            html.Label("TIFF directory", style=_lbl)
+            html.Input(
+                v_model=("tiff_dir", ""),
+                placeholder="Select a TIFF directory",
+                readonly=True,
+                click=(_fb_open, "['tiff_dir', 'dir']"),
+                style=_inp + " cursor:pointer;",
+            )
 
         html.Label("Scans", style=_lbl)
         html.Input(
             v_model=("scan_range", ""),
             type="text",
-            placeholder="e.g. 17-20, 30 (blank = all)",
+            placeholder=("loader_mode === 'CSX' ? 'scan_id(s), e.g. 149291' : 'e.g. 17-20, 30 (blank = all)'",),
             style=_inp,
         )
+
+        with html.Div(v_show="loader_mode === 'CSX'"):
+            html.Strong("CSX / tiled", style="display:block; margin-top:14px;")
+            html.Label("Tiled URI", style=_lbl)
+            html.Input(v_model=("csx_uri", ""), type="text", style=_inp)
+            html.Label("Catalog path", style=_lbl)
+            html.Input(v_model=("csx_path", ""), type="text", placeholder="csx/raw", style=_inp)
+            html.Label("API key (optional)", style=_lbl)
+            html.Input(v_model=("csx_api_key", ""), type="password", autocomplete="off", style=_inp)
+            html.Label("Energy offset (eV)", style=_lbl)
+            html.Input(v_model=("csx_energy_offset", ""), type="number", step="0.1", style=_inp)
+            html.Label("Harmonic (e.g. 3 for λ/3)", style=_lbl)
+            html.Input(v_model=("csx_harmonic", ""), type="number", step="1", min="1", style=_inp)
+            html.Label("Dark scans: gain 8, 2, 1 (optional)", style=_lbl)
+            html.Input(v_model=("csx_dark_scans", ""), type="text", placeholder="e.g. 149280, 149281, 149282", style=_inp)
 
         with html.Div(v_show="loader_mode === 'ISR'"):
             html.Label("SPEC file (ISR only)", style=_lbl)

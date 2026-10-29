@@ -82,8 +82,10 @@ class RSMBuilder:
         xrayutilities sample axes (outer→inner). Provide three entries; omit to
         use the default ['z-', 'y-', 'x+'].
     detector_axes : Sequence[str] | None
-        xrayutilities detector axes (outer→inner). Provide one entry or an
-        empty sequence to disable the detector rotation; omit to use ['z+'].
+        xrayutilities detector axes (outer→inner). Provide one entry, two
+        entries (driven by the ``tth`` and ``tth2`` columns), or an empty
+        sequence to disable the detector rotation; omit to use ['z+'].
+        A per-frame ``wavelength`` column (Å) overrides the setup wavelength.
     polarization : float | None
         Fraction of the beam polarized in the horizontal (lab x) plane, e.g.
         0.99 for a synchrotron. None disables the polarization correction.
@@ -190,9 +192,11 @@ class RSMBuilder:
         detectorAxis = _validate_axes(
             "detector_axes",
             _coerce_axes(detector_axes, default_detector_axes),
-            len(self.detector_angle_names),
+            None,
             allow_empty=True,
         )
+        if len(detectorAxis) > 2:
+            raise ValueError("detector_axes supports at most 2 entries (tth, tth2).")
 
         self.sample_axes = tuple(sampleAxis)
         self.detector_axes = tuple(detectorAxis)
@@ -420,11 +424,14 @@ class RSMBuilder:
             "chi": "chi",
             "phi": "phi",
             "tth": "tth",
+            "tth2": "tth2",
         }
         self.motor_map = {**default_motor_map, **(motor_map or {})}
 
         # remember if a tth column is actually present
         self._has_tth = self.motor_map["tth"] in self.df.columns
+        self._has_tth2 = self.motor_map["tth2"] in self.df.columns
+        self._has_wavelength = "wavelength" in self.df.columns
 
     # ───────────────────────────────────────────────────────────────────────────
     # Intensity corrections (polarization / Lorentz)
@@ -433,19 +440,22 @@ class RSMBuilder:
     def has_corrections(self) -> bool:
         return self.polarization is not None or self.lorentz != "none"
 
-    def correction_factor(self, tth: float = 0.0) -> np.ndarray:
+    def correction_factor(self, *det_angles: float) -> np.ndarray:
         """Per-pixel multiplicative correction ``1 / (P·L)`` for one frame.
 
-        Only the detector arm angle changes the lab-frame pixel directions, so
-        the factor is cached for the most recent ``tth``.
+        Only the detector arm angles change the lab-frame pixel directions, so
+        the factor is cached for the most recent detector angles.
         """
-        if self._corr_cache is not None and self._corr_cache[0] == tth:
+        n_det = len(self.qconv.detectorAxis)
+        det = tuple(float(a) for a in det_angles[:n_det])
+        det += (0.0,) * (n_det - len(det))
+        if self._corr_cache is not None and self._corr_cache[0] == det:
             return self._corr_cache[1]
 
         # With all sample angles at zero the sample frame equals the lab frame,
         # so area() returns Q_lab = kf - ki with ki = k·ŷ (beam along +y).
         zeros = (0.0,) * len(self.sample_angle_names)
-        angs = (*zeros, tth) if len(self.qconv.detectorAxis) else zeros
+        angs = (*zeros, *det)
         qx, qy, qz = self.qconv.area(*angs, wl=self.qconv.wavelength, deg=True)
         k = _TWO_PI / float(self.qconv.wavelength)
         s1 = np.stack((qx, qy + k, qz), axis=-1).astype(np.float64)
@@ -469,7 +479,7 @@ class RSMBuilder:
             corr *= np.maximum(inv_L, 1e-6)
 
         corr = corr.astype(self.dtype, copy=False)
-        self._corr_cache = (tth, corr)
+        self._corr_cache = (det, corr)
         return corr
 
     # ───────────────────────────────────────────────────────────────────────────
@@ -524,23 +534,27 @@ class RSMBuilder:
                 if self._has_tth
                 else 0.0
             )
+            tth2 = (
+                float(getattr(row, self.motor_map["tth2"]))
+                if self._has_tth2
+                else 0.0
+            )
+            det = (tth, tth2)[: len(self.qconv.detectorAxis)]
+            wl = (
+                float(row.wavelength)
+                if self._has_wavelength
+                else self.qconv.wavelength
+            )
 
             # Assemble angle tuple in the order XU expects:
-            #   (*sample_angles outer→inner, *detector_angles)
-            # → (phi, chi, omega, tth) if a detectorAxis was given, else (phi, chi, omega)
-            if len(self.qconv.detectorAxis):
-                angs = (omega, chi, phi, tth)
-            else:
-                angs = (omega, chi, phi)
-            # print("angles:", angs)
+            #   (*sample_angles outer→inner, *detector_angles outer→inner)
+            angs = (omega, chi, phi, *det)
             # qconv.area(...) is the core forward model: given this frame's
             # angles, it returns the Q-vector for EVERY detector pixel at once
             # (arrays shaped like the image). This is where pixels become
             # reciprocal-space coordinates.
             # Q in Å^-1
-            qx, qy, qz = self.qconv.area(
-                *angs, wl=self.qconv.wavelength, deg=True
-            )
+            qx, qy, qz = self.qconv.area(*angs, wl=wl, deg=True)
             Q64 = np.stack((qx, qy, qz), axis=-1)
             Qf = Q64.astype(self.dtype, copy=False)
 
@@ -560,7 +574,7 @@ class RSMBuilder:
             Q_samp[idx] = Qf
             HKL[idx] = HKLf
             if self.has_corrections:
-                intensity_arr = intensity_arr * self.correction_factor(tth)
+                intensity_arr = intensity_arr * self.correction_factor(*det)
             Icube[idx] = intensity_arr
 
             if verbose and (idx % 10 == 0 or idx == Nf - 1):
