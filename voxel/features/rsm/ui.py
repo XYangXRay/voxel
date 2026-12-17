@@ -48,6 +48,7 @@ def build_tabs(ctx):
             html.Option("CMS", value="CMS")
             html.Option("ISR", value="ISR")
             html.Option("CSX (tiled)", value="CSX")
+            html.Option("CDI (Eiger HDF5)", value="CDI")
 
         with html.Div(v_show="loader_mode === 'CSX'"):
             html.Label("Tiled URL", style=_lbl)
@@ -89,10 +90,10 @@ def build_tabs(ctx):
                 html.Div("{{ csx_login_expires }}", style="font-size:11px; opacity:0.7; margin-top:4px;")
 
         with html.Div(v_show="loader_mode !== 'CSX'"):
-            html.Label("TIFF directory", style=_lbl)
+            html.Label("{{ loader_mode === 'CDI' ? 'HDF5 directory (*_master.h5)' : 'TIFF directory' }}", style=_lbl)
             html.Input(
                 v_model=("tiff_dir", ""),
-                placeholder="Select a TIFF directory",
+                placeholder=("loader_mode === 'CDI' ? 'Select the Eiger data directory' : 'Select a TIFF directory'",),
                 readonly=True,
                 click=(_fb_open, "['tiff_dir', 'dir']"),
                 style=_inp + " cursor:pointer;",
@@ -102,7 +103,10 @@ def build_tabs(ctx):
         html.Input(
             v_model=("scan_range", ""),
             type="text",
-            placeholder=("loader_mode === 'CSX' ? 'scan_id(s) or series, e.g. 149289-149318' : 'e.g. 17-20, 30 (blank = all)'",),
+            placeholder=(
+                "loader_mode === 'CSX' ? 'scan_id(s) or series, e.g. 149289-149318' : "
+                "(loader_mode === 'CDI' ? 'master-file seq numbers, e.g. 685-724' : 'e.g. 17-20, 30 (blank = all)')",
+            ),
             style=_inp,
         )
 
@@ -149,6 +153,19 @@ def build_tabs(ctx):
                 v_model=("cms_angle_step", ""),
                 type="number", step="0.01", min="0", max="360",
                 style=_inp,
+            )
+
+        # CDI rocking angles (the Eiger files carry no goniometer values)
+        with html.Div(v_show="loader_mode === 'CDI'"):
+            html.Strong("CDI rocking angle", style="display:block; margin-top:14px;")
+            html.Label("Start angle (\u00b0)", style=_lbl)
+            html.Input(v_model=("cdi_angle_start", ""), type="number", step="0.001", style=_inp)
+            html.Label("Angle step per file (\u00b0)", style=_lbl)
+            html.Input(v_model=("cdi_angle_step", ""), type="number", step="0.001", style=_inp)
+            html.Div(
+                "th = start + (seq \u2212 first seq) \u00d7 step; frames in each file are summed. "
+                "Geometry and energy are read from the HDF5 files (no YAML needed).",
+                style="font-size:11px; opacity:0.75; margin-top:4px;",
             )
 
         html.Button("\U0001F4C2 Load Data", click=ctrl.load_data, style="width:100%; margin-top:12px; padding:10px 8px; cursor:pointer;")

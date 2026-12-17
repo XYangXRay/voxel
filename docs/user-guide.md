@@ -15,7 +15,8 @@ The left panel is a four-tab accordion that follows the pipeline:
 
 - **Data** — load and prepare
   - Loaders: **CMS** (TIFF directory + angle step) or **ISR** (SPEC file + TIFF frames);
-    **CSX** (Bluesky runs from tiled, see below)
+    **CSX** (Bluesky runs from tiled, see [CSX data](csx.md));
+    **CDI** (Eiger `*_master.h5` files, see [below](#cdi-eiger-hdf5-data))
   - Server-side file browser (confine it with `VOXEL_DATA_ROOT`)
   - Editable experimental setup (distance, pixel pitch, detector size, beam
     center, energy/wavelength kept in sync), populated from a YAML setup file
@@ -44,6 +45,36 @@ The left panel is a four-tab accordion that follows the pipeline:
 
 Each step is its own button; **Stop** cancels a running load/build/regrid.
 3D view: left-drag rotate, wheel/right-drag zoom, middle-drag pan.
+
+## CDI (Eiger HDF5) data
+
+Choose **CDI (Eiger HDF5)** as the loader and pick the directory holding the
+Dectris Eiger NeXus files (`<run-uid>_<seq>_master.h5` + `_data_00000N.h5`).
+The scan range is the master-file sequence number `<seq>`; choosing the
+directory pre-selects the first 40.
+
+- Each master file is one rocking point. Its frames (repeated exposures) are
+  summed; pixels in the detector pixel mask, or stored as the overflow value
+  2³²−1, are set to 0.
+- Detector distance, pixel size, beam center, detector size and energy are read
+  from the first selected master file; no YAML setup file is needed.
+- The goniometer fields in these files are not populated, so enter the rocking
+  angle: `th = start + (seq − first selected seq) × step`. Gaps in the sequence
+  keep their angular spacing.
+- Build defaults: sample axes `z-, y+, x+`, detector axis `z-`, 0-based beam
+  center, Q space (identity UB). Change them in the Build tab if your rocking
+  axis differs.
+
+```python
+from voxel.services.backend import RSMDataLoader_CDI
+
+setup, UB, df = RSMDataLoader_CDI(
+    "path/to/raw_data/13", selected_scans=range(415, 455), angle_start=0.0, angle_step=0.01
+).load()  # df: scan_number, intensity, th, tth/chi/phi = 0, run, nframes
+```
+
+Reading the LZ4/bitshuffle-compressed Eiger data needs `hdf5plugin` (installed
+with the environment).
 
 ## Tomography
 

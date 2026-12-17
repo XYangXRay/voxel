@@ -16,6 +16,7 @@ xrayutilities-compatible wrapper is [voxel/rsm3d/qspace.py](../voxel/rsm3d/qspac
 ```bash
 pixi run test-core          # Rust engine vs xrayutilities (Q, HKL, gridders, end-to-end)
 pixi run test-beam-center   # beam-center accuracy on synthetic SAXS/WAXS frames
+pixi run test-cdi           # CDI Eiger loader on synthetic master/data files
 pixi run test-csx           # CSX loader + builder vs an hklpy E6C/tardis model (mock tiled runs)
 pixi run test-imports       # import-isolation guard for the shared modules
 ```

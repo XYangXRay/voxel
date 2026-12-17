@@ -79,6 +79,7 @@ from voxel.services.parsing import (
     _float,
     _ensure_path,
     _scan_numbers_in_dir_CMS,
+    _scan_numbers_in_dir_CDI,
     _scan_numbers_in_dir_ISR,
     _phi_angles_in_dir_CMS,
     _parse_scan_list,
@@ -107,6 +108,7 @@ from voxel.visualization.colormaps import (
 # --- static UI assets (ui) ---------------------------------------------
 from voxel.ui.assets import (
     COLORMAP_NAMES,
+    CDI_DEFAULT_POINTS,
     DEFAULT_FRAME_COUNT,
     install_favicon,
     _EYE_ON_SVG,
@@ -161,6 +163,9 @@ def create_server():
     # process_hklscan_only flag). Ignored in CMS mode.
     state.setdefault("only_hkl", False)
     state.setdefault("cms_angle_step", 0.50) # range from 0 to 360, default 0.50 (every half-degree)
+    # CDI (Eiger *_master.h5): the files carry no angles, so th = start + (seq - first) * step
+    state.setdefault("cdi_angle_start", 0.0)
+    state.setdefault("cdi_angle_step", 1.0)
     # CSX (tiled) loader
     state.setdefault("csx_uri", "https://tiled.nsls2.bnl.gov")
     state.setdefault("csx_path", "csx/raw")
@@ -1924,6 +1929,14 @@ def create_server():
     # ---------------------------------------------------------------------
     # Pipeline actions
     # ---------------------------------------------------------------------
+    def _apply_cdi_build_defaults():
+        # Eiger beam centers are 0-based; the identity UB makes HKL == Q.
+        state.sample_axes = "z-, y+, x+"
+        state.detector_axes = "z-"
+        state.ub_includes_2pi = True
+        state.one_based_center = False
+        state.space = "q"
+
     def _apply_csx_build_defaults():
         kw = RSMDataLoader_CSX.BUILDER_KWARGS
         state.sample_axes = ", ".join(kw["sample_axes"])
@@ -2015,6 +2028,10 @@ def create_server():
             if not await _csx_connect():
                 _set_status(f"Error: not connected to tiled ({state.csx_conn_msg})")
                 return
+        elif loader_mode == "CDI":
+            if not _scan_numbers_in_dir_CDI(str(tiff_dir)):
+                _set_status("Error: No Eiger *_master.h5 files in the data directory.")
+                return
         elif not setup_path.is_file():
             _set_status("Error: Missing YAML setup file.")
             return
@@ -2031,12 +2048,14 @@ def create_server():
         try:
             _set_status(
                 "Loading CSX scans from tiled..." if loader_mode == "CSX"
+                else "Loading Eiger HDF5 frames..." if loader_mode == "CDI"
                 else "Loading experiment and TIFF frames..."
             )
-            _start_progress("Loading data", ticker=loader_mode != "CSX")
+            reports_progress = loader_mode in ("CSX", "CDI")
+            _start_progress("Loading data", ticker=not reports_progress)
             setup, ub, df, frames = await loop.run_in_executor(
                 None, rsm_pipeline._load_experiment, state, loader_mode,
-                _make_thread_progress_cb() if loader_mode == "CSX" else None,
+                _make_thread_progress_cb() if reports_progress else None,
             )
 
             current_setup, current_ub, current_df, current_frames = setup, ub, df, frames
@@ -2065,7 +2084,11 @@ def create_server():
             )
             state.phi0_ref_deg = float(phi_angles[0]) if phi_angles else 0.0
             n = len(frames) if frames else 0
-            extra = f" {rsm_pipeline.csx_summary(df)}." if loader_mode == "CSX" else ""
+            extra = (
+                f" {rsm_pipeline.csx_summary(df)}." if loader_mode == "CSX"
+                else f" {rsm_pipeline.cdi_summary(df)}." if loader_mode == "CDI"
+                else ""
+            )
             _set_status(f"Data loaded ({n} frame(s)).{extra} Ready to build.")
             _stop_progress(success=True)
         except asyncio.CancelledError:
@@ -3618,8 +3641,11 @@ def create_server():
     @state.change("loader_mode")
     def _on_loader_mode_change(loader_mode=None, **kwargs):
         rsm_pipeline._populate_from_profile(state, loader_mode)
-        if (_ensure_path(loader_mode).upper() or "CMS") == "CSX":
+        mode = _ensure_path(loader_mode).upper() or "CMS"
+        if mode == "CSX":
             _apply_csx_build_defaults()
+        elif mode == "CDI":
+            _apply_cdi_build_defaults()
 
     # When a TIFF directory is chosen, seed the scan-number range from the
     # filenames so roughly the first DEFAULT_FRAME_COUNT frames are
@@ -3650,6 +3676,19 @@ def create_server():
             _set_status(
                 f"Found {len(scans)} scan(s); defaulting to scans "
                 f"{chosen[0]}\u2013{chosen[-1]} ({total} frame(s))."
+            )
+            return
+        if loader_mode == "CDI":
+            # Each master file is one rocking point of ~18 MB once summed, so
+            # start from a modest contiguous block of sequence numbers.
+            scans = _scan_numbers_in_dir_CDI(tiff_dir)
+            if not scans:
+                return
+            first = scans[:CDI_DEFAULT_POINTS]
+            state.scan_range = f"{first[0]}-{first[-1]}"
+            _set_status(
+                f"Found {len(scans)} Eiger master file(s) (seq {scans[0]}\u2013{scans[-1]}); "
+                f"defaulting to seq {first[0]}\u2013{first[-1]}."
             )
             return
         scans = _scan_numbers_in_dir_CMS(tiff_dir)

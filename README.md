@@ -21,6 +21,7 @@ flowchart LR
         CMS["CMS · TIFF stack"]
         ISR["ISR · SPEC + TIFF"]
         CSX["CSX · Bluesky / tiled"]
+        CDI["CDI · Eiger HDF5"]
     end
     subgraph APP["Voxel"]
         direction LR
@@ -37,7 +38,7 @@ flowchart LR
     classDef step fill:#fff6dd,stroke:#f5a623,color:#4a2f00
     classDef out fill:#e9f8ef,stroke:#2e9d5b,color:#0f3d22
     classDef ai fill:#f3e8ff,stroke:#8a4fff,color:#2d0f5c
-    class CMS,ISR,CSX data
+    class CMS,ISR,CSX,CDI data
     class L,B,G,V,A step
     class X out
     class AI ai
@@ -71,16 +72,16 @@ pixi run tomo     # Tomography app
 
 The app opens in your browser. Options: `--port PORT`, `--host HOST`, `--no-browser`.
 
-### On a remote machine (e.g. `eru`)
+### On a remote machine
 
 ```mermaid
 flowchart LR
-    B["💻 Browser on your computer<br/>http://localhost:8765"] -->|SSH tunnel| V["🖥️ Voxel on eru<br/>localhost:8765"]
+    B["💻 Browser on your computer<br/>http://localhost:8765"] -->|SSH tunnel| V["🖥️ Voxel on the remote machine<br/>localhost:8765"]
 ```
 
 1. On the remote machine: `pixi run start`. It prints a tunnel command.
 2. On your computer, run that command, e.g.
-   `ssh -N -L 8765:localhost:8765 <user>@eru.nsls2.bnl.gov`
+   `ssh -N -L 8765:localhost:8765 <user>@<remote-host>`
 3. Open <http://localhost:8765/>.
 
 In a VS Code Remote-SSH terminal, VS Code can open and forward it for you. Details:
@@ -90,7 +91,7 @@ In a VS Code Remote-SSH terminal, VS Code can open and forward it for you. Detai
 
 | | |
 |---|---|
-| 📘 [User guide](docs/user-guide.md) | Workflow, tomography, beam-center estimation |
+| 📘 [User guide](docs/user-guide.md) | Workflow, CDI (Eiger HDF5) data, tomography, beam-center estimation |
 | 🤖 [AI assistant](docs/ai-assistant.md) | Connecting an LLM, switching models, sandboxed Python |
 | 🔭 [CSX data from tiled](docs/csx.md) | NSLS-II 23-ID-1 Bluesky runs |
 | 🖥️ [Remote machine (SSH)](docs/remote.md) | Viewing the app from your local browser |

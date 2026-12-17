@@ -357,6 +357,159 @@ class RSMDataloader_CMS:
         return setup, UB, df
 
 
+class RSMDataLoader_CDI:
+    """
+    CDI loader for Dectris Eiger NeXus files (e.g. CHX ``*_master.h5``).
+
+    Each ``<run-uid>_<seq>_master.h5`` is one rocking-curve point. Its frames
+    (``entry/data/data_*``, linked to ``*_data_00000N.h5``) are repeated
+    exposures at the same angle and are summed into one image; pixels flagged
+    by the detector pixel mask (or stored as the 2**32-1 overflow value) are
+    set to 0. Detector distance, pixel size, beam center and energy come from
+    the first selected master file, so no YAML setup file is needed.
+
+    The goniometer fields in these files are not populated (all 0), so the
+    rocking angle is synthesized from the sequence number:
+        th = angle_start + (seq - first_selected_seq) * angle_step
+    Returns: setup, UB (identity), df (same columns as the CMS loader).
+    """
+
+    MASTER_GLOB = "*_master.h5"
+    SEQ_REGEX = r"_(\d+)_master\.h5$"
+    _DET = "entry/instrument/detector"
+
+    def __init__(
+        self,
+        data_dir: str,
+        *,
+        selected_scans=None,
+        angle_start: float = 0.0,
+        angle_step: float = 1.0,
+        crop_window: Tuple[Tuple[int, int], Tuple[int, int]] | None = None,
+        progress_callback=None,
+    ):
+        self.data_dir = Path(data_dir)
+        self.selected_scans = selected_scans
+        self.angle_start = float(angle_start)
+        self.angle_step = float(angle_step)
+        self.crop_window = crop_window
+        self.progress_callback = progress_callback
+
+    @classmethod
+    def master_files(cls, data_dir) -> dict:
+        """Map sequence number -> master file path for ``data_dir``."""
+        pattern = re.compile(cls.SEQ_REGEX)
+        found = {}
+        for path in Path(data_dir).expanduser().glob(cls.MASTER_GLOB):
+            match = pattern.search(path.name)
+            if match:
+                found[int(match.group(1))] = path
+        return found
+
+    @classmethod
+    def _setup_from_master(cls, f) -> "ExperimentSetup":
+        det = f[cls._DET]
+        spec = det["detectorSpecific"]
+        energy_ev = float(spec["photon_energy"][()])
+        wavelength = None
+        if "entry/instrument/beam/incident_wavelength" in f:
+            wavelength = float(f["entry/instrument/beam/incident_wavelength"][()])
+        return ExperimentSetup(
+            distance=float(det["detector_distance"][()]),
+            pitch=float(det["x_pixel_size"][()]),
+            ycenter=int(round(float(det["beam_center_y"][()]))),
+            xcenter=int(round(float(det["beam_center_x"][()]))),
+            xpixels=int(spec["x_pixels_in_detector"][()]),
+            ypixels=int(spec["y_pixels_in_detector"][()]),
+            energy=energy_ev / 1000.0 if energy_ev > 0 else None,
+            wavelength=wavelength if energy_ev <= 0 else None,
+        )
+
+    @classmethod
+    def _summed_image(cls, f, mask) -> np.ndarray:
+        total = None
+        for name in sorted(f["entry/data"]):
+            stack = np.asarray(f["entry/data"][name][()])
+            if stack.ndim == 2:
+                stack = stack[None]
+            bad = stack >= np.iinfo(stack.dtype).max if stack.dtype.kind == "u" else ~np.isfinite(stack)
+            frames = np.where(bad, 0, stack).astype(np.float64).sum(axis=0)
+            total = frames if total is None else total + frames
+        if total is None:
+            raise ValueError("no frames in entry/data")
+        if mask is not None and mask.shape == total.shape:
+            total[mask] = 0.0
+        return total.astype(np.float32)
+
+    def load(self):
+        try:
+            import hdf5plugin  # noqa: F401  (registers the Eiger LZ4/bitshuffle filters)
+        except ImportError as exc:
+            raise ImportError("RSMDataLoader_CDI needs the 'hdf5plugin' package to read Eiger data.") from exc
+
+        if not self.data_dir.expanduser().is_dir():
+            raise ValueError(f"RSMDataLoader_CDI: directory not found: {self.data_dir}")
+        files = self.master_files(self.data_dir)
+        if not files:
+            raise ValueError(f"RSMDataLoader_CDI: no '{self.MASTER_GLOB}' files in {self.data_dir}")
+
+        seqs = sorted(files)
+        if self.selected_scans is not None:
+            if isinstance(self.selected_scans, numbers.Integral):
+                wanted = {int(self.selected_scans)}
+            else:
+                wanted = {int(s) for s in self.selected_scans}
+            seqs = [s for s in seqs if s in wanted]
+            if not seqs:
+                raise ValueError("RSMDataLoader_CDI: no master files match selected_scans.")
+
+        setup = None
+        mask = None
+        images, runs, nframes = [], [], []
+        for i, seq in enumerate(seqs):
+            path = files[seq]
+            try:
+                with h5py.File(path, "r") as f:
+                    if setup is None:
+                        setup = self._setup_from_master(f)
+                        mask_key = f"{self._DET}/detectorSpecific/pixel_mask"
+                        if mask_key in f:
+                            mask = np.asarray(f[mask_key][()]) != 0
+                    nframes.append(int(f[f"{self._DET}/detectorSpecific/nimages"][()]))
+                    img = self._summed_image(f, mask)
+            except (OSError, KeyError, ValueError) as exc:
+                raise ValueError(f"RSMDataLoader_CDI: cannot read {path.name}: {exc}") from exc
+            if self.crop_window is not None:
+                (r0, r1), (c0, c1) = self.crop_window
+                img = img[r0:r1, c0:c1]
+            images.append(img)
+            runs.append(re.sub(self.SEQ_REGEX, "", path.name))
+            if self.progress_callback is not None:
+                self.progress_callback(i + 1, len(seqs))
+
+        seq_arr = np.asarray(seqs, dtype=float)
+        df = pd.DataFrame(
+            {
+                "scan_number": seqs,
+                "intensity": images,
+                "tth": 0.0,
+                "th": self.angle_start + (seq_arr - seq_arr[0]) * self.angle_step,
+                "chi": 0.0,
+                "phi": 0.0,
+                "run": runs,
+                "nframes": nframes,
+            }
+        )
+        df.attrs["cdi"] = {
+            "runs": sorted(set(runs)),
+            "frames_summed": int(sum(nframes)),
+            "energy_keV": setup.energy_keV,
+            "distance_m": setup.distance,
+        }
+        # No orientation matrix in the files: identity UB, i.e. HKL == Q.
+        return setup, np.eye(3, dtype=float), df
+
+
 _TILED_CLIENTS: dict = {}
 
 

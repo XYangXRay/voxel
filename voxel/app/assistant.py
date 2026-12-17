@@ -51,13 +51,15 @@ def model_choices() -> list[dict]:
 # key -> (type, description). Only these keys may be written by the assistant.
 PARAMS: dict[str, tuple[type, str]] = {
     # Data
-    "loader_mode": (str, "Beamline loader: 'CMS', 'ISR' or 'CSX' (NSLS-II tiled; scan_range = scan_id(s))"),
-    "tiff_dir": (str, "Directory containing the detector TIFF frames"),
+    "loader_mode": (str, "Beamline loader: 'CMS', 'ISR', 'CSX' (NSLS-II tiled; scan_range = scan_id(s)) or 'CDI' (Eiger *_master.h5 in tiff_dir; scan_range = master-file seq numbers)"),
+    "tiff_dir": (str, "Directory containing the detector frames (TIFF, or Eiger *_master.h5 for CDI)"),
     "spec_path": (str, "SPEC file path (ISR only)"),
     "setup_path": (str, "YAML setup/profile file"),
     "scan_range": (str, "Scans to load, e.g. '17-20, 30'; blank = all"),
     "only_hkl": (bool, "ISR only: load only HKL scans"),
     "cms_angle_step": (float, "CMS angle step in degrees (0-360)"),
+    "cdi_angle_start": (float, "CDI rocking angle of the first selected master file (degrees)"),
+    "cdi_angle_step": (float, "CDI rocking angle step per master-file sequence number (degrees)"),
     "csx_energy_offset": (str, "CSX: eV added to pgm_energy_setpoint; blank = start-doc energy_shift"),
     "csx_harmonic": (str, "CSX: photon energy harmonic (3 for lambda/3); blank = parsed from 'purpose'"),
     "csx_dark_scans": (str, "CSX: dark scan_ids for gain auto, x2, x1; blank = nearest darks"),

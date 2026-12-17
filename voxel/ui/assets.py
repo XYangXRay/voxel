@@ -118,6 +118,8 @@ COLORMAP_NAMES = [
 # Default number of frames to pre-select when a TIFF directory is chosen. The
 # scan-range inputs are seeded so the first DEFAULT_FRAME_COUNT frames load.
 DEFAULT_FRAME_COUNT = 362
+# CDI loads one summed ~18 MB Eiger image per master file; seed a smaller block.
+CDI_DEFAULT_POINTS = 40
 
 # Layer-panel eye toggle glyphs, rendered as inline SVG via Vue's v-html (see
 # the layer panel). Using inline SVG instead of a CSS url() data URI avoids the

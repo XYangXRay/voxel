@@ -1,6 +1,6 @@
 # Running on a remote machine (SSH)
 
-To run the app on a remote machine (e.g. `eru`) and view it in a browser on your own
+To run the app on a remote machine and view it in a browser on your own
 computer, start it as usual on the remote machine (`pixi run start` or `pixi run tomo`).
 Over SSH the app:
 
@@ -10,7 +10,7 @@ flowchart LR
         B["🌐 Browser<br/>http://localhost:8765"]
         T["🔐 ssh -N -L 8765:localhost:8765"]
     end
-    subgraph remote["🖥️ Remote machine (eru)"]
+    subgraph remote["🖥️ Remote machine"]
         V["Voxel server<br/>localhost:8765"]
     end
     B --> T -->|"SSH tunnel"| V
@@ -23,10 +23,10 @@ flowchart LR
 - prints the tunnel command for your computer:
 
 ```text
-Voxel is running on the remote machine eru.nsls2.bnl.gov (port 8765).
+Voxel is running on the remote machine <remote-host> (port 8765).
 To open it in a browser on your local computer, run there:
 
-    ssh -N -L 8765:localhost:8765 <user>@eru.nsls2.bnl.gov
+    ssh -N -L 8765:localhost:8765 <user>@<remote-host>
 
 then browse to http://localhost:8765/
 ```

@@ -53,6 +53,20 @@ def _scan_numbers_in_dir_CMS(tiff_dir: Optional[str]) -> list:
     return sorted(scans)
 
 
+
+def _scan_numbers_in_dir_CDI(data_dir: Optional[str]) -> list:
+    """Return the sequence numbers of the Eiger ``*_<seq>_master.h5`` files in ``data_dir``."""
+    directory = Path(_ensure_path(data_dir)).expanduser()
+    if not directory.is_dir():
+        return []
+    pattern = re.compile(r"_(\d+)_master\.h5$")
+    scans = []
+    for path in directory.glob("*_master.h5"):
+        match = pattern.search(path.name)
+        if match:
+            scans.append(int(match.group(1)))
+    return sorted(scans)
+
 # phi angle embedded in the filenames, e.g. "..._phi-130.000_..." or
 # "..._phi12.500_...".
 PHI_ANGLE_REGEX = r"phi[-_]?(-?\d+(?:\.\d+)?)"

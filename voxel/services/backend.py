@@ -33,6 +33,7 @@ _rsm3d = importlib.import_module("rsm3d.rsm3d")
 RSMDataLoader_ISR = _data_io.RSMDataLoader_ISR
 RSMDataloader_CMS = _data_io.RSMDataloader_CMS
 RSMDataLoader_CSX = _data_io.RSMDataLoader_CSX
+RSMDataLoader_CDI = _data_io.RSMDataLoader_CDI
 tiled_connect = _data_io.tiled_connect
 tiled_is_connected = _data_io.tiled_is_connected
 TiledLoginCancelled = _data_io.TiledLoginCancelled
@@ -190,6 +191,7 @@ __all__ = (
     "RSMDataLoader_ISR",
     "RSMDataloader_CMS",
     "RSMDataLoader_CSX",
+    "RSMDataLoader_CDI",
     "tiled_connect",
     "tiled_is_connected",
     "TiledLoginCancelled",

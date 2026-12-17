@@ -10,16 +10,21 @@ No VTK / rendering here (proven render-free by AST analysis).
 import yaml
 from pathlib import Path
 
-from voxel.services.backend import RSMDataLoader_ISR, RSMDataloader_CMS, RSMDataLoader_CSX, RSMBuilder
+from voxel.services.backend import RSMDataLoader_ISR, RSMDataloader_CMS, RSMDataLoader_CSX, RSMDataLoader_CDI, RSMBuilder
 from voxel.services.parsing import (
     _float,
     _ensure_path,
     _scan_numbers_in_dir_CMS,
+    _scan_numbers_in_dir_CDI,
     _scan_numbers_in_dir_ISR,
     _parse_scan_list,
     _parse_ub_matrix,
     _format_ub_matrix,
 )
+
+# Each CDI master file is one ~18 MB summed Eiger image; refuse an
+# unselected load of a large directory rather than exhausting memory.
+CDI_MAX_UNSELECTED = 200
 
 
 def _selected_scans_from_state(state, tiff_dir):
@@ -40,6 +45,8 @@ def _selected_scans_from_state(state, tiff_dir):
     loader_mode = _ensure_path(state.loader_mode).upper() or "CMS"
     if loader_mode == "ISR":
         scans = sorted({scan for scan, _data in _scan_numbers_in_dir_ISR(tiff_dir)})
+    elif loader_mode == "CDI":
+        scans = _scan_numbers_in_dir_CDI(tiff_dir)
     else:
         scans = _scan_numbers_in_dir_CMS(tiff_dir)
     if not scans:
@@ -121,6 +128,25 @@ def _load_experiment(state, loader_mode, progress_callback=None):
     if loader_mode == "CSX":
         setup, ub, df = _load_csx(state, progress_callback)
         return setup, ub, df, list(df["intensity"])
+    if loader_mode == "CDI":
+        data_dir = Path(_ensure_path(state.tiff_dir)).expanduser()
+        selected = _selected_scans_from_state(state, str(data_dir))
+        if selected is None:
+            available = _scan_numbers_in_dir_CDI(str(data_dir))
+            if len(available) > CDI_MAX_UNSELECTED:
+                raise ValueError(
+                    f"{len(available)} master files found; enter a scan range "
+                    f"(sequence numbers {available[0]}-{available[-1]}) to load a subset."
+                )
+        loader = RSMDataLoader_CDI(
+            str(data_dir),
+            selected_scans=selected,
+            angle_start=_float(getattr(state, "cdi_angle_start", 0.0), 0.0),
+            angle_step=_float(getattr(state, "cdi_angle_step", 1.0), 1.0),
+            progress_callback=progress_callback,
+        )
+        setup, ub, df = loader.load()
+        return setup, ub, df, list(df["intensity"])
     setup_path = Path(_ensure_path(state.setup_path)).expanduser()
     tiff_dir = Path(_ensure_path(state.tiff_dir)).expanduser()
     selected_scans = _selected_scans_from_state(state, str(tiff_dir))
@@ -147,6 +173,19 @@ def _load_experiment(state, loader_mode, progress_callback=None):
     if df is not None and "intensity" in getattr(df, "columns", []):
         frames = list(df["intensity"])
     return setup, ub, df, frames
+
+def cdi_summary(df):
+    """Short description of a CDI load (runs, summed exposures, angle range)."""
+    meta = getattr(df, "attrs", {}).get("cdi") or {}
+    if df is None or not len(df):
+        return ""
+    th = df["th"]
+    runs = meta.get("runs", [])
+    return (
+        f"{len(runs)} run(s), {meta.get('frames_summed', 0)} exposures summed; "
+        f"th {th.min():g}\u2013{th.max():g}\u00b0; E={meta.get('energy_keV', 0):.3f} keV, "
+        f"distance {meta.get('distance_m', 0):.3f} m"
+    )
 
 def _populate_setup_fields(state, setup, frames):
     """Reflect a loaded ExperimentSetup into the Data-tab fields."""
