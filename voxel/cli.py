@@ -9,22 +9,24 @@ import argparse
 from typing import Optional, Sequence
 
 from voxel.app.server import run_server
+from voxel.metadata import META
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Launch the Voxel (Napari ResView) web application using Trame."
+        prog="voxel", description=META["apps"]["rsm"]["cli_description"]
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {META['app']['version']}")
     parser.add_argument(
         "--port",
         type=int,
-        default=0,
+        default=META["server"]["port"],
         help="Port to bind the Trame server (0 = auto).",
     )
     parser.add_argument(
         "--host",
         type=str,
-        default="localhost",
+        default=META["server"]["host"],
         help="Host address to bind the server.",
     )
     parser.add_argument(

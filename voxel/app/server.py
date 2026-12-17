@@ -15,9 +15,11 @@ state, so they are intentionally kept together inside ``create_server``.
 import os
 import asyncio
 import base64
+import contextlib
 import gc
 import io
 import math
+import threading
 import time
 from pathlib import Path
 import pathlib
@@ -119,6 +121,9 @@ from voxel.ui.assets import (
 from voxel.features.base import FeatureContext
 from voxel.features.rsm.feature import RSMFeature
 from voxel.app.assistant import ChatAssistant, build_chat_panel
+from voxel.metadata import META
+
+_RSM = META["apps"]["rsm"]
 
 
 def create_server():
@@ -126,12 +131,19 @@ def create_server():
     # heavy RSM engine (backend -> rsm3d -> xrayutilities), so the shared
     # surface stays import-clean (guarded by tests/test_import_isolation.py).
     # The RSM app pulls these when it builds; a future tomography app won't.
-    from voxel.services.backend import RSMDataLoader_CSX, write_rsm_volume_to_vtr_compat, yaml_path
+    from voxel.services.backend import (
+        RSMDataLoader_CSX,
+        TiledLoginCancelled,
+        tiled_connect,
+        tiled_is_connected,
+        write_rsm_volume_to_vtr_compat,
+        yaml_path,
+    )
     from voxel.features.rsm import pipeline as rsm_pipeline
 
-    server = get_server(name="voxel_web", client_type="vue3")
+    server = get_server(name=_RSM["server_name"], client_type="vue3")
     state, ctrl = server.state, server.controller
-    install_favicon(server, "Voxel")
+    install_favicon(server, _RSM["tab_title"])
     # Static stylesheet: browser-cached, no per-frame cost.
     server.enable_module({
         "serve": {"voxel_ui": str(Path(__file__).resolve().parent.parent / "ui" / "web")},
@@ -153,9 +165,16 @@ def create_server():
     state.setdefault("csx_uri", "https://tiled.nsls2.bnl.gov")
     state.setdefault("csx_path", "csx/raw")
     state.setdefault("csx_api_key", "")
-    state.setdefault("csx_energy_offset", 0.0)
-    state.setdefault("csx_harmonic", 1)
+    state.setdefault("csx_energy_offset", "")
+    state.setdefault("csx_harmonic", "")
     state.setdefault("csx_dark_scans", "")
+    state.setdefault("csx_flat_scan", "")
+    state.setdefault("csx_norm_exposure", True)
+    state.setdefault("csx_conn_state", "idle")  # idle | connecting | connected | error
+    state.setdefault("csx_conn_msg", "")
+    state.setdefault("csx_login_url", "")
+    state.setdefault("csx_login_code", "")
+    state.setdefault("csx_login_expires", "")
     # Scan-number selection, parsed from the TIFF filenames. Accepts a single
     # scan ("30") or an inclusive range / list ("17-20, 30"); empty = all.
     # Auto-seeded to the first DEFAULT_FRAME_COUNT frames when a TIFF directory
@@ -199,7 +218,8 @@ def create_server():
     # Intensity corrections applied per pixel during Build.
     state.setdefault("polarization_enabled", False)
     state.setdefault("polarization_fraction", 0.99)
-    state.setdefault("lorentz_mode", "none")
+    state.setdefault("lorentz_enabled", False)
+    state.setdefault("lorentz_mode", "rotation")
     state.setdefault("lorentz_axis", "z")
     # Symmetry fill of the unmeasured half of reciprocal space during Regrid.
     state.setdefault("symmetry_fill", "none")
@@ -393,10 +413,8 @@ def create_server():
     state.setdefault("hq_snapshot_busy", False)
 
     renderer = vtkRenderer()
-    # Same vertical gradient as the tomography viewer (Background = bottom, Background2 = top).
-    renderer.GradientBackgroundOn()
-    renderer.SetBackground(0.02, 0.05, 0.20)  # deep dark blue
-    renderer.SetBackground2(0.85, 0.86, 0.88)  # bright gray
+    renderer.GradientBackgroundOff()
+    renderer.SetBackground(0.0, 0.0, 0.0)
     renderer.SetLayer(0)
 
     # Overlay renderer for the world-axes gizmo. It sits on a higher layer and
@@ -1913,6 +1931,76 @@ def create_server():
         state.ub_includes_2pi = bool(kw["ub_includes_2pi"])
         state.one_based_center = False
 
+    csx_cancel = {"event": None}
+
+    def _csx_target():
+        uri = _ensure_path(getattr(state, "csx_uri", "")) or RSMDataLoader_CSX.TILED_URI
+        return uri, (_ensure_path(getattr(state, "csx_api_key", "")) or None)
+
+    async def _csx_connect() -> bool:
+        """Connect to tiled, showing the device-login code in the Data tab."""
+        uri, api_key = _csx_target()
+        if tiled_is_connected(uri, api_key):
+            state.csx_conn_state = "connected"
+            return True
+        loop = asyncio.get_event_loop()
+        cancel = threading.Event()
+        csx_cancel["event"] = cancel
+
+        def on_code(url, code, expires_s):
+            def apply():
+                with state:
+                    state.csx_login_url = url
+                    state.csx_login_code = code
+                    state.csx_login_expires = f"Code valid for {int(expires_s // 60)} min."
+                    state.csx_conn_msg = "Waiting for sign-in…"
+            loop.call_soon_threadsafe(apply)
+
+        with state:
+            state.csx_conn_state = "connecting"
+            state.csx_conn_msg = f"Connecting to {uri}…"
+        try:
+            client = await loop.run_in_executor(
+                None,
+                lambda: tiled_connect(uri, api_key=api_key, on_code=on_code, cancel=cancel),
+            )
+            who = ""
+            with contextlib.suppress(Exception):
+                ids = (client.context.whoami() or {}).get("identities") or []
+                who = f" as {ids[0]['id']}" if ids else ""
+            state.csx_conn_state = "connected"
+            state.csx_conn_msg = f"Connected{who}."
+            return True
+        except TiledLoginCancelled:
+            state.csx_conn_state = "idle"
+            state.csx_conn_msg = "Login cancelled."
+        except Exception as exc:
+            state.csx_conn_state = "error"
+            state.csx_conn_msg = f"Connection failed: {exc}"
+        finally:
+            csx_cancel["event"] = None
+            state.csx_login_code = ""
+            state.csx_login_url = ""
+            state.csx_login_expires = ""
+            state.flush()
+        return False
+
+    @ctrl.trigger("csx_connect")
+    def csx_connect():
+        asyncio.get_event_loop().create_task(_csx_connect())
+
+    @ctrl.trigger("csx_cancel")
+    def csx_cancel_login():
+        if csx_cancel["event"] is not None:
+            csx_cancel["event"].set()
+
+    @state.change("csx_uri", "csx_api_key")
+    def _on_csx_target_change(**kwargs):
+        if state.csx_conn_state != "connecting":
+            connected = tiled_is_connected(*_csx_target())
+            state.csx_conn_state = "connected" if connected else "idle"
+            state.csx_conn_msg = "Connected." if connected else ""
+
     async def _do_load_data():
         nonlocal current_setup, current_ub, current_df, current_frames
         nonlocal current_builder, regrid_volume, regrid_axes
@@ -1923,6 +2011,9 @@ def create_server():
         if loader_mode == "CSX":
             if not _parse_scan_list(getattr(state, "scan_range", "")):
                 _set_status("Error: Enter the CSX scan_id(s) to load.")
+                return
+            if not await _csx_connect():
+                _set_status(f"Error: not connected to tiled ({state.csx_conn_msg})")
                 return
         elif not setup_path.is_file():
             _set_status("Error: Missing YAML setup file.")
@@ -1942,9 +2033,10 @@ def create_server():
                 "Loading CSX scans from tiled..." if loader_mode == "CSX"
                 else "Loading experiment and TIFF frames..."
             )
-            _start_progress("Loading data", ticker=True)
+            _start_progress("Loading data", ticker=loader_mode != "CSX")
             setup, ub, df, frames = await loop.run_in_executor(
-                None, rsm_pipeline._load_experiment, state, loader_mode
+                None, rsm_pipeline._load_experiment, state, loader_mode,
+                _make_thread_progress_cb() if loader_mode == "CSX" else None,
             )
 
             current_setup, current_ub, current_df, current_frames = setup, ub, df, frames
@@ -1973,7 +2065,8 @@ def create_server():
             )
             state.phi0_ref_deg = float(phi_angles[0]) if phi_angles else 0.0
             n = len(frames) if frames else 0
-            _set_status(f"Data loaded ({n} frame(s)). Ready to build.")
+            extra = f" {rsm_pipeline.csx_summary(df)}." if loader_mode == "CSX" else ""
+            _set_status(f"Data loaded ({n} frame(s)).{extra} Ready to build.")
             _stop_progress(success=True)
         except asyncio.CancelledError:
             _set_status("Load cancelled.")
@@ -3677,11 +3770,11 @@ def create_server():
             html.Img(src="logo.png", alt="", style="width:36px; height:36px; flex:none;")
             with html.Div(style="display:flex; align-items:baseline; gap:10px;"):
                 html.H2(
-                    "Voxel",
+                    META["app"]["name"],
                     style="margin:0; font-size:1.3rem; font-weight:700; letter-spacing:-0.01em; color:#0f2a4d;",
                 )
                 html.Span(
-                    "-> 3D RSM",
+                    f"-> {_RSM['subtitle']}",
                     style="font-size:1.05rem; font-weight:600; color:#3a7bff;",
                 )
             html.Button(
@@ -3816,7 +3909,7 @@ def create_server():
                 ),
             )
             # CSS twin of the VTK gradient so the viewer doesn't flash a different color before the first frame.
-            with html.Div(style="flex:1; min-width:0; height:100%; background:linear-gradient(to top, #050d33, #d9dbe0); display:flex; flex-direction:column;"):
+            with html.Div(style="flex:1; min-width:0; height:100%; background:#000000; display:flex; flex-direction:column;"):
                 # Progress bar pinned to the top of the viewer. Shown only while
                 # a long-running step runs (load / build / regrid / export). For
                 # build/regrid the fill width is a real per-frame percentage;
@@ -4087,7 +4180,11 @@ def create_server():
     return server
 
 
-def run_server(port: int = 0, host: str = "localhost", open_browser: bool = True):
+def run_server(
+    port: int = META["server"]["port"],
+    host: str = META["server"]["host"],
+    open_browser: bool = True,
+):
     server = create_server()
     server.start(port=port, host=host, open_browser=open_browser)
 

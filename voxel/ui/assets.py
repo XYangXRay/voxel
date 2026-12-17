@@ -11,6 +11,8 @@ import base64
 import functools
 import io
 
+from voxel.metadata import META
+
 # Voxel logo: an isometric cube split into a 2x2x2 voxel grid, front voxel lit.
 VOXEL_LOGO_SVG = (
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
@@ -81,7 +83,7 @@ def voxel_logo_png(size: int = 64) -> bytes:
     return buf.getvalue()
 
 
-def install_favicon(server, title: str = "Voxel") -> None:
+def install_favicon(server, title: str = META["app"]["name"]) -> None:
     """Set the browser tab title and serve the Voxel logo in place of trame's."""
     server.state.trame__title = title
     # New URL so browsers don't reuse a cached trame logo.

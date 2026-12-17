@@ -49,6 +49,45 @@ def build_tabs(ctx):
             html.Option("ISR", value="ISR")
             html.Option("CSX (tiled)", value="CSX")
 
+        with html.Div(v_show="loader_mode === 'CSX'"):
+            html.Label("Tiled URL", style=_lbl)
+            with html.Div(style="display:flex; gap:6px; align-items:center;"):
+                html.Input(v_model=("csx_uri", ""), type="text", style=_inp + " flex:1; min-width:0;")
+                html.Button(
+                    "{{ csx_conn_state === 'connecting' ? 'Cancel' : (csx_conn_state === 'connected' ? '\u2713 Connected' : 'Connect') }}",
+                    click="csx_conn_state === 'connecting' ? trigger('csx_cancel') : trigger('csx_connect')",
+                    style="padding:6px 10px; cursor:pointer; white-space:nowrap;",
+                )
+            html.Div(
+                "{{ csx_conn_msg }}",
+                v_show="csx_conn_msg",
+                style=(
+                    "csx_conn_state === 'connected' ? 'color:#2e9d5b; font-size:12px; margin-top:4px;' : "
+                    "(csx_conn_state === 'error' ? 'color:#d9534f; font-size:12px; margin-top:4px;' : "
+                    "'font-size:12px; margin-top:4px; opacity:0.8;')",
+                ),
+            )
+            with html.Div(
+                v_show="csx_login_code",
+                style="margin-top:8px; padding:10px; border:1px solid rgba(120,140,255,0.5); border-radius:8px; background:rgba(120,140,255,0.08);",
+            ):
+                html.Div("Sign in to tiled: open", style="font-size:12px;")
+                html.A(
+                    "{{ csx_login_url }}",
+                    href=("csx_login_url",),
+                    target="_blank",
+                    rel="noopener noreferrer",
+                    style="font-size:12px; word-break:break-all;",
+                )
+                html.Div("and enter the code", style="font-size:12px; margin-top:6px;")
+                html.Div(
+                    "{{ csx_login_code }}",
+                    title="Click to copy",
+                    click="$event.view.navigator.clipboard && $event.view.navigator.clipboard.writeText(csx_login_code)",
+                    style="font:600 22px/1.3 monospace; letter-spacing:2px; cursor:copy; user-select:all; margin-top:2px;",
+                )
+                html.Div("{{ csx_login_expires }}", style="font-size:11px; opacity:0.7; margin-top:4px;")
+
         with html.Div(v_show="loader_mode !== 'CSX'"):
             html.Label("TIFF directory", style=_lbl)
             html.Input(
@@ -63,24 +102,27 @@ def build_tabs(ctx):
         html.Input(
             v_model=("scan_range", ""),
             type="text",
-            placeholder=("loader_mode === 'CSX' ? 'scan_id(s), e.g. 149291' : 'e.g. 17-20, 30 (blank = all)'",),
+            placeholder=("loader_mode === 'CSX' ? 'scan_id(s) or series, e.g. 149289-149318' : 'e.g. 17-20, 30 (blank = all)'",),
             style=_inp,
         )
 
         with html.Div(v_show="loader_mode === 'CSX'"):
-            html.Strong("CSX / tiled", style="display:block; margin-top:14px;")
-            html.Label("Tiled URI", style=_lbl)
-            html.Input(v_model=("csx_uri", ""), type="text", style=_inp)
+            html.Strong("CSX options", style="display:block; margin-top:14px;")
             html.Label("Catalog path", style=_lbl)
             html.Input(v_model=("csx_path", ""), type="text", placeholder="csx/raw", style=_inp)
-            html.Label("API key (optional)", style=_lbl)
+            html.Label("API key (optional, instead of login)", style=_lbl)
             html.Input(v_model=("csx_api_key", ""), type="password", autocomplete="off", style=_inp)
             html.Label("Energy offset (eV)", style=_lbl)
-            html.Input(v_model=("csx_energy_offset", ""), type="number", step="0.1", style=_inp)
+            html.Input(v_model=("csx_energy_offset", ""), type="text", placeholder="auto (start doc energy_shift)", style=_inp)
             html.Label("Harmonic (e.g. 3 for λ/3)", style=_lbl)
-            html.Input(v_model=("csx_harmonic", ""), type="number", step="1", min="1", style=_inp)
-            html.Label("Dark scans: gain 8, 2, 1 (optional)", style=_lbl)
-            html.Input(v_model=("csx_dark_scans", ""), type="text", placeholder="e.g. 149280, 149281, 149282", style=_inp)
+            html.Input(v_model=("csx_harmonic", ""), type="text", placeholder="auto (from 'purpose', e.g. lam/3)", style=_inp)
+            html.Label("Dark scans: gain auto, x2, x1", style=_lbl)
+            html.Input(v_model=("csx_dark_scans", ""), type="text", placeholder="auto (nearest darks)", style=_inp)
+            html.Label("Flatfield scan", style=_lbl)
+            html.Input(v_model=("csx_flat_scan", ""), type="text", placeholder="auto (flatfield run in the series) / none", style=_inp)
+            with html.Label(style=_lbl + " display:flex; align-items:center; gap:6px; cursor:pointer;"):
+                html.Input(type="checkbox", v_model=("csx_norm_exposure", True), style="margin:0; width:auto;")
+                html.Span("Normalize by exposure time (ADU/s)")
 
         with html.Div(v_show="loader_mode === 'ISR'"):
             html.Label("SPEC file (ISR only)", style=_lbl)
@@ -191,28 +233,31 @@ def build_tabs(ctx):
         html.Label("Fuzzy width", style=_lbl)
         html.Input(v_model=("width_fuzzy", ""), type="number", min="0", step="0.01", style=_inp)
 
-        html.Strong("Corrections", style="display:block; margin-top:16px;")
+        html.Strong("Corrections (optional)", style="display:block; margin-top:16px;")
         with html.Label(style=_lbl + " display:flex; align-items:center; gap:6px; cursor:pointer;"):
             html.Input(type="checkbox", v_model=("polarization_enabled", False), style="margin:0; width:auto;")
             html.Span("Polarization")
-        html.Label("Horizontal polarization fraction", style=_lbl)
-        html.Input(
-            v_model=("polarization_fraction", 0.99),
-            type="number", min="0", max="1", step="0.01",
-            disabled=("!polarization_enabled",),
-            style=_inp,
-        )
-        html.Label("Lorentz", style=_lbl)
-        with html.Select(v_model=("lorentz_mode", "none"), style=_inp):
-            html.Option("none", value="none")
-            html.Option("rotation 1/|e\u00b7(s0\u00d7s1)|", value="rotation")
-            html.Option("1/sin(2\u03b8)", value="sin2theta")
-        with html.Div(v_show="lorentz_mode === 'rotation'"):
-            html.Label("Rotation (scan) axis, lab frame", style=_lbl)
-            with html.Select(v_model=("lorentz_axis", "z"), style=_inp):
-                html.Option("z (vertical)", value="z")
-                html.Option("x (horizontal)", value="x")
-                html.Option("y (beam)", value="y")
+        with html.Div(v_show="polarization_enabled"):
+            html.Label("Horizontal polarization fraction", style=_lbl)
+            html.Input(
+                v_model=("polarization_fraction", 0.99),
+                type="number", min="0", max="1", step="0.01",
+                style=_inp,
+            )
+        with html.Label(style=_lbl + " display:flex; align-items:center; gap:6px; cursor:pointer;"):
+            html.Input(type="checkbox", v_model=("lorentz_enabled", False), style="margin:0; width:auto;")
+            html.Span("Lorentz")
+        with html.Div(v_show="lorentz_enabled"):
+            html.Label("Lorentz factor", style=_lbl)
+            with html.Select(v_model=("lorentz_mode", "rotation"), style=_inp):
+                html.Option("rotation 1/|e\u00b7(s0\u00d7s1)|", value="rotation")
+                html.Option("1/sin(2\u03b8)", value="sin2theta")
+            with html.Div(v_show="lorentz_mode === 'rotation'"):
+                html.Label("Rotation (scan) axis, lab frame", style=_lbl)
+                with html.Select(v_model=("lorentz_axis", "z"), style=_inp):
+                    html.Option("z (vertical)", value="z")
+                    html.Option("x (horizontal)", value="x")
+                    html.Option("y (beam)", value="y")
 
         html.Strong("Full space", style="display:block; margin-top:16px;")
         html.Label("Symmetry fill (Regrid)", style=_lbl)

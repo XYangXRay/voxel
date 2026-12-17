@@ -22,18 +22,31 @@ from trame.widgets import html
 
 from voxel.services.llm import LLMClient, LLMError
 from voxel.app.sandbox import Grant, Sandbox, SandboxError, resolve_grant
+from voxel.metadata import META, env_or
 
-MAX_TOOL_ROUNDS = 12
-MAX_DIR_ENTRIES = 200
-MAX_IMAGES_IN_CONTEXT = 2
-MAX_IMAGE_EDGE = 768
-PY_TIMEOUT = float(os.environ.get("VOXEL_CHAT_PY_TIMEOUT", "120"))
-PY_MAX_OUTPUT = 8000
+_CFG = META["assistant"]
+MAX_TOOL_ROUNDS = _CFG["max_tool_rounds"]
+MAX_DIR_ENTRIES = _CFG["max_dir_entries"]
+MAX_IMAGES_IN_CONTEXT = _CFG["max_images_in_context"]
+MAX_IMAGE_EDGE = _CFG["max_image_edge"]
+PY_TIMEOUT = env_or("VOXEL_CHAT_PY_TIMEOUT", float(_CFG["python"]["timeout"]))
+PY_MAX_OUTPUT = _CFG["python"]["max_output"]
 # Opt-in: run model-written Python without asking first (new file access still asks).
-PY_AUTO_RUN = os.environ.get("VOXEL_CHAT_PY_AUTORUN", "0").lower() in ("1", "true", "yes")
+PY_AUTO_RUN = env_or("VOXEL_CHAT_PY_AUTORUN", bool(_CFG["python"]["auto_run"]))
 _PY_CMD_RE = re.compile(r"^/py(?:thon)?\b\s*(.*)$", re.S)
 _ALLOW_CMD_RE = re.compile(r"^/allow\s+(.+?)(?:\s+(rw|ro))?\s*$")
 _REVOKE_CMD_RE = re.compile(r"^/revoke\s+(.+?)\s*$")
+_MODEL_CMD_RE = re.compile(r"^/models?\b\s*(.*)$", re.S)
+
+
+def model_choices() -> list[dict]:
+    """Menu entries ``{value: "<provider>::<model>", text}`` from the configured providers."""
+    out = []
+    for name, prov in META["assistant"]["llm"]["providers"].items():
+        for model in prov.get("models") or [prov.get("model", "")]:
+            if model:
+                out.append({"value": f"{name}::{model}", "text": f"{prov.get('label', name)} · {model}"})
+    return out
 
 # key -> (type, description). Only these keys may be written by the assistant.
 PARAMS: dict[str, tuple[type, str]] = {
@@ -45,9 +58,11 @@ PARAMS: dict[str, tuple[type, str]] = {
     "scan_range": (str, "Scans to load, e.g. '17-20, 30'; blank = all"),
     "only_hkl": (bool, "ISR only: load only HKL scans"),
     "cms_angle_step": (float, "CMS angle step in degrees (0-360)"),
-    "csx_energy_offset": (float, "CSX: eV added to pgm_energy_setpoint"),
-    "csx_harmonic": (int, "CSX: photon energy harmonic (3 for lambda/3)"),
-    "csx_dark_scans": (str, "CSX: dark scan_ids for gain 8, 2, 1, e.g. '101, 102, 103'"),
+    "csx_energy_offset": (str, "CSX: eV added to pgm_energy_setpoint; blank = start-doc energy_shift"),
+    "csx_harmonic": (str, "CSX: photon energy harmonic (3 for lambda/3); blank = parsed from 'purpose'"),
+    "csx_dark_scans": (str, "CSX: dark scan_ids for gain auto, x2, x1; blank = nearest darks"),
+    "csx_flat_scan": (str, "CSX: flatfield scan_id; blank = flatfield run in the series"),
+    "csx_norm_exposure": (bool, "CSX: divide frames by exposure time to combine counting times"),
     "exp_distance": (float, "Sample-detector distance (m)"),
     "exp_pitch": (float, "Detector pixel pitch (m)"),
     "exp_det_h": (int, "Detector height (px)"),
@@ -71,9 +86,10 @@ PARAMS: dict[str, tuple[type, str]] = {
     "normalize": (str, "Regrid normalization: 'mean' or 'sum'"),
     "fuzzy_gridder": (bool, "Use the fuzzy gridder"),
     "width_fuzzy": (float, "Fuzzy gridder width"),
-    "polarization_enabled": (bool, "Apply polarization correction during build_rsm"),
+    "polarization_enabled": (bool, "Apply polarization correction during build_rsm (off by default; enable only if asked)"),
     "polarization_fraction": (float, "Horizontal polarization fraction (0-1), e.g. 0.99 for synchrotron"),
-    "lorentz_mode": (str, "Lorentz correction during build_rsm: 'none', 'rotation' (1/|e.(s0 x s1)|) or 'sin2theta'"),
+    "lorentz_enabled": (bool, "Apply Lorentz correction during build_rsm (off by default; enable only if asked)"),
+    "lorentz_mode": (str, "Lorentz factor used when lorentz_enabled: 'rotation' (1/|e.(s0 x s1)|) or 'sin2theta'"),
     "lorentz_axis": (str, "Lab rotation/scan axis for rotation Lorentz: 'z' (vertical), 'x' or 'y'"),
     "symmetry_fill": (str, "Full-space fill during regrid when beam center is at the ROI edge: 'none', 'mirror_y' (Qy->-Qy) or 'friedel' (Q->-Q)"),
     # View
@@ -475,7 +491,13 @@ class ChatAssistant:
         state.setdefault("chat_busy", False)
         state.setdefault("chat_input", "")
         state.setdefault("chat_messages", [])
-        state.setdefault("chat_model", self.client.base_url)
+        state.setdefault("chat_model", f"{self.client.model} @ {self.client.base_url}")
+        options = model_choices()
+        current = self._llm_value()
+        if current not in [o["value"] for o in options]:
+            options.insert(0, {"value": current, "text": f"{self.client.provider} · {self.client.model or 'auto'}"})
+        state.setdefault("chat_llm_options", options)
+        state.setdefault("chat_llm", current)
         state.setdefault("chat_pending_code", "")
         state.setdefault("chat_pending_paths", [])
         state.setdefault("chat_grants", [])
@@ -497,7 +519,7 @@ class ChatAssistant:
             return
         self.state.chat_input = ""
         self._post("user", text)
-        if self._grant_command(text):
+        if self._model_command(text) or self._grant_command(text):
             return
         self.state.chat_busy = True
         self.state.flush()
@@ -524,6 +546,49 @@ class ChatAssistant:
     def _resolve_approval(self, decision: str):
         if self._approval is not None and not self._approval.done():
             self._approval.set_result(decision)
+
+    # ---- model selection -------------------------------------------------
+    def _llm_value(self) -> str:
+        return f"{self.client.provider}::{self.client.model or ''}"
+
+    def set_model(self, value: Optional[str] = None):
+        """Switch provider/model (``"<provider>::<model>"``); the conversation is kept."""
+        value = str(value if isinstance(value, str) else self.state.chat_llm or "")
+        if value == self._llm_value():
+            return
+        if self.state.chat_busy:
+            self.state.chat_llm = self._llm_value()
+            self._post("error", "Wait for the current reply (or Stop it) before switching models.")
+            return
+        provider, _, model = value.partition("::")
+        try:
+            client = LLMClient(provider=provider, model=model or None)
+        except LLMError as exc:
+            self.state.chat_llm = self._llm_value()
+            self._post("error", str(exc))
+            return
+        self.client = client
+        self.state.chat_llm = self._llm_value()
+        self.state.chat_model = f"{client.model or 'auto'} @ {client.base_url}"
+        self._post("tool", f"⚙ model: {client.model or 'auto'} ({provider})")
+
+    def _model_command(self, text: str) -> bool:
+        """Handle ``/model`` (list) and ``/model <name>`` (switch); True if ``text`` was one."""
+        m = _MODEL_CMD_RE.match(text.strip())
+        if not m:
+            return False
+        arg = m.group(1).strip()
+        options = self.state.chat_llm_options or []
+        if not arg:
+            lines = [("▸ " if o["value"] == self._llm_value() else "  ") + o["text"] for o in options]
+            self._post("tool", "Models (/model <name> to switch):\n" + "\n".join(lines))
+            return True
+        value = next(
+            (o["value"] for o in options if arg in (o["value"], o["value"].partition("::")[2])),
+            arg if "::" in arg else f"{self.client.provider}::{arg}",
+        )
+        self.set_model(value)
+        return True
 
     # ---- file-system grants ----------------------------------------------
     def _sync_grants(self):
@@ -790,7 +855,7 @@ class ChatAssistant:
                 raise
             self._drop_images()
             self._post("error", "The LLM server rejected the image (image input disabled); continuing without it. "
-                                "Start vLLM with --limit-mm-per-prompt '{\"image\": 4}' to enable it.")
+                                "Use a vision-capable model to enable it.")
             return await loop.run_in_executor(None, self.client.chat, self._messages(), self.tools)
 
     @staticmethod
@@ -987,7 +1052,7 @@ class ChatAssistant:
 # Client-side drag of the panel by its header (no server round-trip); buttons stay clickable.
 # Vue templates don't expose document/window, so reach them through the event.
 _DRAG_JS = (
-    "if($event.button!==0||$event.target.closest('button')){return;}"
+    "if($event.button!==0||$event.target.closest('button,select')){return;}"
     "$event.preventDefault();"
     "var p=$event.currentTarget.parentElement;"
     "var d=$event.currentTarget.ownerDocument, w=$event.view;"
@@ -1037,10 +1102,17 @@ def build_chat_panel(assistant: ChatAssistant):
             html.Img(src="logo.png", alt="", style="width:22px; height:22px; flex:none; pointer-events:none;")
             with html.Div(style="flex:1; min-width:0;"):
                 html.Strong("Assistant", style="color:#0f2a4d; font-size:0.92rem;")
-                html.Div(
-                    "{{ chat_model }}",
-                    style="font-size:0.7rem; color:#6b7385; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;",
-                )
+                with html.Select(
+                    v_model=("chat_llm",),
+                    change=(assistant.set_model, "[$event.target.value]"),
+                    disabled=("chat_busy",),
+                    title=("chat_model",),
+                    style=(
+                        "display:block; width:100%; margin-top:2px; font-size:0.72rem; color:#4a5568; "
+                        "padding:1px 4px; border:1px solid #d6dfec; border-radius:6px; background:#ffffff; cursor:pointer;"
+                    ),
+                ):
+                    html.Option("{{ o.text }}", v_for="o in chat_llm_options", key="o.value", value=("o.value",))
             html.Button("Clear", click=assistant.clear, style="padding:4px 10px; cursor:pointer;")
             html.Button("\u2715", click="chat_open = false", title="Close", style="padding:4px 9px; cursor:pointer;")
         with html.Div(
@@ -1146,7 +1218,7 @@ def build_chat_panel(assistant: ChatAssistant):
             html.Textarea(
                 v_model=("chat_input", ""),
                 rows="2",
-                placeholder="Ask the assistant; /py <code> runs sandboxed Python; /allow <path> [rw] grants access",
+                placeholder="Ask the assistant; /model lists or switches models; /py <code> runs sandboxed Python; /allow <path> [rw] grants access",
                 disabled=("chat_busy",),
                 v_on_keydown_enter_exact_prevent=(assistant.send, "[chat_input]"),
                 style="flex:1; resize:none; font-size:0.85rem; padding:8px 10px;",

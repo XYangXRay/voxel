@@ -57,24 +57,69 @@ def _csx_dark_scans(text):
     scans = tuple(int(p) if p and p.lower() != "none" else None for p in parts[:3])
     return scans if any(s is not None for s in scans) else None
 
-def _load_csx(state):
+def _optional_float(value):
+    text = str(value if value is not None else "").strip().lower()
+    return None if text in ("", "auto", "none") else float(text)
+
+def _load_csx(state, progress_callback=None):
     scans = _parse_scan_list(getattr(state, "scan_range", ""))
     if not scans:
         raise ValueError("Enter the CSX scan_id(s) to load.")
+    harmonic = _optional_float(getattr(state, "csx_harmonic", ""))
+    flat_text = str(getattr(state, "csx_flat_scan", "") or "").strip().lower()
+    flat_scan = None if flat_text in ("", "auto", "none") else int(float(flat_text))
     loader = RSMDataLoader_CSX(
         scans,
         uri=_ensure_path(getattr(state, "csx_uri", "")) or RSMDataLoader_CSX.TILED_URI,
         path=_ensure_path(getattr(state, "csx_path", "")) or RSMDataLoader_CSX.TILED_PATH,
         api_key=_ensure_path(getattr(state, "csx_api_key", "")) or None,
-        energy_offset_eV=_float(getattr(state, "csx_energy_offset", 0.0), 0.0),
-        harmonic=max(1, int(_float(getattr(state, "csx_harmonic", 1), 1))),
+        energy_offset_eV=_optional_float(getattr(state, "csx_energy_offset", "")),
+        harmonic=None if harmonic is None else max(1, int(harmonic)),
         dark_scans=_csx_dark_scans(getattr(state, "csx_dark_scans", "")),
+        flat_scan=flat_scan,
+        auto_flat=flat_text != "none",
+        normalize_exposure=bool(getattr(state, "csx_norm_exposure", True)),
+        progress_callback=progress_callback,
     )
     return loader.load()
 
-def _load_experiment(state, loader_mode):
+def csx_summary(df):
+    """Short description of the metadata a CSX load used."""
+    meta = getattr(df, "attrs", {}).get("csx") or {}
+    scans = meta.get("scans", [])
+    if not scans:
+        return ""
+    if len(scans) == 1:
+        s = scans[0]
+        e0, e1 = s["energy_eV"]
+        energy = f"{e0:.1f} eV" if abs(e1 - e0) < 0.05 else f"{e0:.1f}-{e1:.1f} eV"
+        darks = ", ".join(str(d) for d in s["dark_scans"] if d is not None) if s["dark_scans"] else "none"
+        text = (
+            f"scan {s['scan_id']} ({s['plan_name']}, {s['npts']} pts): E={energy} "
+            f"(x{s['harmonic']}, shift {s['energy_shift_eV']:+g} eV), darks {darks}"
+        )
+    else:
+        e0 = min(s["energy_eV"][0] for s in scans)
+        e1 = max(s["energy_eV"][1] for s in scans)
+        harmonics = sorted({s["harmonic"] for s in scans})
+        exposures = sorted({round(s["exposure_s"], 3) for s in scans if s.get("exposure_s")})
+        no_dark = [s["scan_id"] for s in scans if not s["dark_scans"]]
+        text = (
+            f"{len(scans)} data runs ({sum(s['npts'] for s in scans)} pts), "
+            f"E={e0:.1f}-{e1:.1f} eV (x{'/'.join(map(str, harmonics))}), "
+            f"exposures {', '.join(f'{x:g}' for x in exposures)} s"
+            + (f", no darks for {no_dark}" if no_dark else ", darks auto-matched")
+        )
+    skipped = meta.get("skipped") or {}
+    if skipped:
+        text += f"; skipped {len(skipped)} dark/flatfield run(s)"
+    if meta.get("flat_scan") is not None:
+        text += f"; flat field from scan {meta['flat_scan']}"
+    return text + f"; intensity in {meta.get('intensity_units', 'ADU')}"
+
+def _load_experiment(state, loader_mode, progress_callback=None):
     if loader_mode == "CSX":
-        setup, ub, df = _load_csx(state)
+        setup, ub, df = _load_csx(state, progress_callback)
         return setup, ub, df, list(df["intensity"])
     setup_path = Path(_ensure_path(state.setup_path)).expanduser()
     tiff_dir = Path(_ensure_path(state.tiff_dir)).expanduser()
@@ -291,11 +336,13 @@ def _apply_setup_overrides(state, set_status, setup):
         set_status(f"Setup override skipped: {exc}")
 
 def _corrections_from_state(state) -> dict:
-    """Polarization / Lorentz builder kwargs from the Build-tab fields."""
+    """Polarization / Lorentz builder kwargs from the Build-tab fields (both off unless enabled)."""
     pol = None
     if bool(getattr(state, "polarization_enabled", False)):
         pol = min(1.0, max(0.0, _float(getattr(state, "polarization_fraction", 0.99), 0.99)))
-    lorentz = (_ensure_path(getattr(state, "lorentz_mode", "none")) or "none").lower()
+    lorentz = "none"
+    if bool(getattr(state, "lorentz_enabled", False)):
+        lorentz = (_ensure_path(getattr(state, "lorentz_mode", "rotation")) or "rotation").lower()
     axis = (_ensure_path(getattr(state, "lorentz_axis", "z")) or "z").lower()
     return {"polarization": pol, "lorentz": lorentz, "lorentz_axis": axis}
 

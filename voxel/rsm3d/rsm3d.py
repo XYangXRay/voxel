@@ -707,6 +707,9 @@ class RSMBuilder:
             G.dataRange(xmin, xmax, ymin, ymax, zmin, zmax)
 
         def _feed(X, Y, Z, W):
+            ok = np.isfinite(W)
+            if not ok.all():
+                X, Y, Z, W = X[ok], Y[ok], Z[ok], W[ok]
             for sx, sy, sz in copies:
                 if fuzzy and width is not None:
                     G(sx * X, sy * Y, sz * Z, W, width=width)

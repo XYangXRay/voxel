@@ -3,8 +3,9 @@
 A browser-based tool for reconstructing and exploring 3D reciprocal-space maps
 (RSMs) and tomography data. Built with [Trame](https://kitware.github.io/trame/)
 and VTK, with a native Rust core for reciprocal-space conversion and gridding,
-and an optional AI assistant (any OpenAI-compatible LLM server, e.g. Qwen on
-vLLM) that can drive the workflow and analyze the data.
+and an optional AI assistant (the irmo model server, NVIDIA Nemotron 3.5 Super VL
+on llama.cpp, or GPT / Llama / Claude through the NSLS-II AI Foundry gateway) that
+can drive the workflow and analyze the data.
 
 - **Voxel → 3D RSM**: `pixi run start`
 - **Voxel → Tomography**: `pixi run tomo`
@@ -15,7 +16,7 @@ The left panel is a four-tab accordion that follows the pipeline:
 
 - **Data** — load and prepare
   - Loaders: **CMS** (TIFF directory + angle step) or **ISR** (SPEC file + TIFF frames);
-    **CSX** (`RSMDataLoader_CSX`, Python API): Bluesky runs from tiled, see below
+    **CSX** (Bluesky runs from tiled, see below)
   - Server-side file browser (confine it with `VOXEL_DATA_ROOT`)
   - Editable experimental setup (distance, pixel pitch, detector size, beam
     center, energy/wavelength kept in sync), populated from a YAML setup file
@@ -25,9 +26,9 @@ The left panel is a four-tab accordion that follows the pipeline:
     the beam center may lie on or outside the cropped edge
 - **Build** — **Build RSM** computes Q/HKL per pixel, then **Regrid** bins it onto
   a uniform 3D grid (nearest-bin or fuzzy gridder, mean or sum)
-  - **Corrections** applied per pixel during Build: polarization (horizontal
-    fraction, e.g. 0.99) and Lorentz (`rotation` 1/|e·(s0×s1)| about a chosen
-    lab axis, or `1/sin 2θ`)
+  - **Corrections** (optional, off by default; tick to apply per pixel during Build):
+    polarization (horizontal fraction, e.g. 0.99) and Lorentz (`rotation`
+    1/|e·(s0×s1)| about a chosen lab axis, or `1/sin 2θ`)
   - **Full space**: optional symmetry fill at Regrid (`mirror Qy → −Qy` or
     `Friedel Q → −Q`) to reconstruct the unmeasured half
 - **View** — render in Q (Å⁻¹) or HKL with colormap, log intensity, contrast,
@@ -70,24 +71,56 @@ show me the middle slice"*).
 
 ### Connecting the LLM
 
-The assistant talks to an OpenAI-compatible endpoint, by default
-`http://localhost:8000/v1`. For a remote server, forward the port:
+Settings are in [voxel/metadata.toml](voxel/metadata.toml) `[assistant.llm]`.
+Pick a provider with `provider = ...` there or `VOXEL_LLM_PROVIDER`:
+
+| Provider | API | Default model | Key |
+|---|---|---|---|
+| `irmo` | OpenAI Chat Completions, via SSH tunnel | `nemotron-3.5-super-vl` | `~/.irmo-agent/vllm_api_key` |
+| `nsls2` | NSLS-II AI Foundry gateway, OpenAI Responses (GPT, Llama) | `gpt-5.5` | `$AIFAPIM_API_KEY`, else `~/.config/voxel/aifapim_api_key` |
+| `nsls2-claude` (default) | NSLS-II AI Foundry gateway, Anthropic Messages (Claude) | `claude-opus-4-8` | same |
+
+**irmo** (Nemotron 3.5 Super VL, tool calling and images):
+
+1. On the GPU node: `irmo start`, then `irmo connect --api` and paste the printed
+   `Host irmo` block into `~/.ssh/config` on this computer.
+2. Copy the API key (once): `mkdir -p ~/.irmo-agent && chmod 700 ~/.irmo-agent &&
+   scp <node>:.irmo-agent/vllm_api_key ~/.irmo-agent/ && chmod 600 ~/.irmo-agent/vllm_api_key`
+3. On this computer: `ssh -N irmo` (keep it running; forwards the API to `localhost:8000`).
+
+In VS Code Remote-SSH set `"remote.autoForwardPorts": false`, otherwise VS Code may
+grab port 8000 and the tunnel fails with `Address already in use`.
+
+**NSLS-II AI Foundry gateway** (`hermes.nsls2.bnl.gov`, reachable from any network;
+request a subscription key from DSSI). Store the key once in an owner-only file
+(pasted at a hidden prompt, so it stays out of the shell history; never put it in the repo):
 
 ```bash
-ssh -N -L 8000:localhost:8000 user@remote-host
+mkdir -p ~/.config/voxel && chmod 700 ~/.config/voxel
+(umask 077; read -rs "k?API key: " && printf '%s\n' "$k" > ~/.config/voxel/aifapim_api_key; unset k)
+VOXEL_LLM_PROVIDER=nsls2 pixi run start   # GPT (default provider is nsls2-claude)
+VOXEL_LLM_PROVIDER=irmo pixi run start    # local Nemotron via irmo
 ```
 
-For tool calling and image analysis with vLLM, start the server with e.g.
-`--enable-auto-tool-choice --tool-call-parser <parser> --limit-mm-per-prompt '{"image": 4}'`.
-Without native tool calling, Voxel falls back to parsing tool calls from text;
-without image input, image tools degrade to text.
+`$AIFAPIM_API_KEY`, if set, takes precedence over the file. A key file readable by
+other users is refused (`chmod 600` it).
+
+**Switching models**: pick one from the menu under *Assistant* in the chat header,
+or type `/model` (list) / `/model <name>` (switch, e.g. `/model claude-sonnet-4-6`).
+The conversation is kept. The menu lists each provider's `models` in
+[voxel/metadata.toml](voxel/metadata.toml); add names from the gateway's list there.
+`VOXEL_LLM_MODEL` sets the model at startup.
+
+Environment variables override the file:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VOXEL_LLM_BASE_URL` | `http://localhost:8000/v1` | LLM endpoint |
-| `VOXEL_LLM_MODEL` | first model from `/models` | Model id |
-| `VOXEL_LLM_API_KEY` | `EMPTY` | Bearer token |
-| `VOXEL_LLM_THINKING` | `0` | `1` enables Qwen thinking mode (slower) |
+| `VOXEL_LLM_PROVIDER` | `nsls2-claude` | Provider section to use |
+| `VOXEL_LLM_BASE_URL` | provider's `base_url` | LLM endpoint |
+| `VOXEL_LLM_MODEL` | provider's `model` | Model id |
+| `VOXEL_LLM_API_KEY` | provider's `api_key_env`, then `api_key_file` | API key |
+| `VOXEL_LLM_API_KEY_FILE` | provider's `api_key_file` | File holding the key |
+| `VOXEL_LLM_THINKING` | `0` | `1` enables reasoning (slower; irmo and `nsls2` reasoning models) |
 | `VOXEL_LLM_TIMEOUT` | `600` | Request timeout (s) |
 
 ### Sandboxed Python
@@ -125,24 +158,46 @@ supported. It returns row/col, a reliability flag, uncertainty and ring radii
 
 ## CSX (NSLS-II 23-ID-1) data from tiled
 
+In the app choose **CSX (tiled)** as the loader, check the tiled URL and click
+**Connect**. If no cached login exists, the sign-in link and device code are
+shown in the Data tab (the login is cached for later sessions; an API key can be
+used instead). Then enter the scan_id(s) or a whole series (e.g. `149289-149318`);
+everything else is read from the run metadata (blank fields = automatic) and
+the Build axes are set for the CSX diffractometer. From Python:
+
 ```python
 from voxel.services.backend import RSMBuilder, RSMDataLoader_CSX
 
-loader = RSMDataLoader_CSX(
-    [149291],                      # scan_id(s); one frame per scan point
-    energy_offset_eV=4, harmonic=3,  # LAMBDA = 3 x (pgm_energy_setpoint + 4 eV)
-    dark_scans=(d8, d2, d1),       # optional dark runs for gain 8/2/1
-)                                  # or catalog=<connected tiled node>
-setup, UB, df = loader.load()
+loader = RSMDataLoader_CSX(range(149289, 149319))  # one frame per scan point
+setup, UB, df = loader.load()          # df.attrs["csx"]: metadata that was used
 builder = RSMBuilder(setup, UB, df, **RSMDataLoader_CSX.BUILDER_KWARGS)
 ```
 
-FastCCD frames are gain-decoded/dark-subtracted like csxtools (beamline view),
-then reoriented for the builder. The beam center defaults to the start
-document's `fccd_intersection` (V, H); distance 0.33 m, pixel 30 µm; UB from
-`tardis_UB`. `tardis` theta/delta/gamma (hklpy E6C) map to sample `z+` and
-detector `z+`, `x+` (two detector circles: `tth`, `tth2`); a per-frame
-`wavelength` column supports fixed-Q energy scans.
+In a series, dark runs and the flatfield run are recognized from the metadata
+and not loaded as frames; every data run gets the darks recorded with its own
+exposure, a flatfield run in the series becomes the flat field, and frames are
+divided by the exposure time (ADU/s) so different counting times can be merged.
+
+Taken from tiled (overridable via keyword arguments):
+
+| Item | Source |
+|---|---|
+| Run | search `scan_id` in `csx/raw` |
+| theta, delta, gamma | primary stream per point, else baseline |
+| UB (includes 2π) | `tardis_UB` in the primary/baseline configuration |
+| Energy | `harmonic × (pgm_energy_setpoint + energy_shift)`; `energy_shift` from the start document, harmonic from `purpose` (e.g. "110 lam/3" → 3) |
+| Beam center | start document `fccd_intersection` (V, H) |
+| Darks (gain auto/x2/x1) | nearest successful dark runs (`fccd.image == "dark"`) with the same exposure |
+| Flat field | flatfield run (`purpose == "flatfield"`) in the series, csxtools `calculate_flatfield` (dead detector half masked) |
+| Exposure | `fccd_cam_acquire_time` |
+| FastCCD layout | `fccd_fccd1_rows` / `row_offset` |
+
+Distance (0.33 m) and pixel size (30 µm) are not recorded at CSX. FastCCD
+frames are gain-decoded/dark-subtracted like csxtools, averaged per point and
+reoriented for the builder. `tardis` theta/delta/gamma (hklpy E6C) map to sample
+`z+` and detector `z+`, `x+` (two detector circles); a per-frame `wavelength`
+column supports fixed-Q energy scans. Verified on scan 149300: HKL at the beam
+center matches hklpy's `tardis_h/k/l` for all points (< 1e-7).
 
 ## Requirements and install
 
@@ -206,10 +261,17 @@ Napari/Qt dependency is needed to run the web app.
 - **"voxel_core not built" warning**: run `pixi run build-core`.
 - **Load fails**: use absolute paths; ensure the YAML has an `ExperimentSetup`
   section and the TIFF directory has `.tif`/`.tiff` files; for ISR check the SPEC file.
-- **Assistant can't connect**: check `curl http://localhost:8000/v1/models`
-  (SSH tunnel up, vLLM finished loading).
-- **"At most 0 image(s)"**: the vLLM server was started with image input
-  disabled; restart it with `--limit-mm-per-prompt '{"image": 4}'`.
+- **Assistant can't connect**: check
+  `curl -H "Authorization: Bearer $(cat ~/.irmo-agent/vllm_api_key)" http://localhost:8000/v1/models`
+  (`irmo status` on the node, `ssh -N irmo` running here).
+- **HTTP 401**: the API key file is missing or stale; copy it again from the node
+  (gateway: `AIFAPIM_API_KEY` unset or wrong).
+- **HTTP 406** (gateway): the web application firewall blocked the request; start a
+  new chat and rephrase.
+- **HTTP 404 from a Claude model** (gateway): transient regional failover; retry in a
+  few minutes.
+- **HTTP 404 `model ... does not exist`**: `[assistant.llm].model` differs from the
+  model irmo serves; set it (or leave it empty to use the served one).
 - **Sandbox blocked a file**: grant it with `/allow <path>` (add `rw` to write).
 - **Rendering issues**: keep grid sizes reasonable (16–256 per axis).
 

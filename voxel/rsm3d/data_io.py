@@ -357,6 +357,106 @@ class RSMDataloader_CMS:
         return setup, UB, df
 
 
+_TILED_CLIENTS: dict = {}
+
+
+class TiledLoginCancelled(Exception):
+    pass
+
+
+def _device_code_login(http_client, spec, on_code=None, cancel=None):
+    """OAuth2 device-code login that reports (url, code, expires_s) via ``on_code``."""
+    import time
+
+    import httpx
+    from tiled.client.utils import handle_error
+
+    auth_endpoint = spec.links["auth_endpoint"]
+    client_id = spec.links.get("client_id")
+    token_endpoint = spec.links.get("token_endpoint")
+    oauth2 = bool(client_id and token_endpoint)
+    if oauth2:
+        scopes = " ".join(sorted({"openid", "offline_access"} | set(spec.extra_scopes or [])))
+        verification = handle_error(
+            http_client.post(auth_endpoint, data={"client_id": client_id, "scope": scopes})
+        ).json()
+        url = next(
+            verification[k]
+            for k in ("verification_uri_complete", "verification_uri", "verification_url")
+            if verification.get(k)
+        )
+    else:
+        verification = handle_error(http_client.post(auth_endpoint)).json()
+        token_endpoint = verification["verification_uri"]
+        url = verification["authorization_uri"]
+    expires = float(verification["expires_in"])
+    if on_code is not None:
+        on_code(url, verification["user_code"], expires)
+    else:
+        print(f"Visit {url} and enter the code {verification['user_code']}")
+
+    deadline = time.monotonic() + expires
+    interval = float(verification.get("interval", 5))
+    while time.monotonic() < deadline:
+        if cancel is not None and cancel.wait(interval):
+            raise TiledLoginCancelled("Login cancelled.")
+        if cancel is None:
+            time.sleep(interval)
+        grant = {"device_code": verification["device_code"],
+                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}
+        if oauth2:
+            resp = http_client.post(token_endpoint, data={**grant, "client_id": client_id})
+        else:
+            resp = http_client.post(token_endpoint, json=grant, auth=None)
+        if resp.status_code == httpx.codes.BAD_REQUEST:
+            body = resp.json()
+            error = body.get("error") if oauth2 else (body.get("detail") or {}).get("error")
+            if error == "authorization_pending":
+                continue
+            if error == "slow_down":
+                interval += 5
+                continue
+            resp.raise_for_status()
+        return handle_error(resp).json()
+    raise TimeoutError("Login code expired; connect again.")
+
+
+def tiled_connect(uri, *, api_key=None, on_code=None, cancel=None):
+    """Connect to a tiled server (cached per uri/api_key).
+
+    Uses an API key or cached login tokens when available; otherwise runs the
+    device-code login, reporting the sign-in URL and code through
+    ``on_code(url, code, expires_s)`` instead of the terminal.
+    """
+    key = (str(uri).rstrip("/"), api_key or None)
+    if key in _TILED_CLIENTS:
+        return _TILED_CLIENTS[key]
+    from tiled.client.constructors import from_context
+    from tiled.client.context import Context
+
+    context, parts = Context.from_any_uri(key[0], api_key=api_key or None)
+    providers = context.server_info.authentication.providers or []
+    if not context.authenticated and providers:
+        try:
+            cached = context.use_cached_tokens()
+        except Exception:
+            context.http_client.auth = None
+            cached = False
+        if not cached:
+            spec = next((p for p in providers if p.mode == "external"), None)
+            if spec is None:
+                raise RuntimeError("This tiled server uses password login; provide an API key.")
+            tokens = _device_code_login(context.http_client, spec, on_code, cancel)
+            context.configure_auth(tokens, remember_me=True)
+    client = from_context(context, node_path_parts=parts)
+    _TILED_CLIENTS[key] = client
+    return client
+
+
+def tiled_is_connected(uri, api_key=None) -> bool:
+    return (str(uri).rstrip("/"), api_key or None) in _TILED_CLIENTS
+
+
 # FastCCD pixel encoding (csxtools/src/fastccd.h)
 _FCCD_GAIN_2 = 0x8000
 _FCCD_GAIN_1 = 0xC000
@@ -393,12 +493,22 @@ class RSMDataLoader_CSX:
     """
     CSX (NSLS-II 23-ID-1) loader: Bluesky runs read from a tiled server.
 
-    Each scan point becomes one frame (the FastCCD frames of a point are
-    averaged). Images are gain-decoded and dark-subtracted like
-    ``csxtools.helpers.fastccd.get_fastccd_images_sized``, giving the
-    "beamline view" (960 x 960, as seen from the detector looking upstream),
-    then transposed/flipped into the RSMBuilder detector convention
-    (rows -> lab -z, columns -> lab +x).
+    Everything needed for the RSM is taken from the run metadata:
+    runs are found by ``scan_id``; theta/delta/gamma per point (primary
+    stream, else baseline); the UB from the ``tardis`` configuration; the
+    photon energy as ``harmonic * (pgm_energy_setpoint + energy_shift)`` with
+    ``energy_shift`` from the start document and the harmonic parsed from its
+    ``purpose`` (e.g. "110 lam/3" -> 3); the beam center from
+    ``fccd_intersection``; and the FastCCD darks (gain auto/x2/x1) as the
+    dark runs closest in time with the same exposure. Distance and pixel size
+    are not recorded at CSX (defaults 0.33 m, 30 um).
+
+    Each scan point becomes one frame (its FastCCD frames are averaged).
+    Images are gain-decoded and dark-subtracted like
+    ``csxtools.helpers.fastccd.get_fastccd_images_sized`` ("beamline view",
+    960 x 960, seen from the detector looking upstream), then
+    transposed/flipped into the RSMBuilder convention (rows -> lab -z,
+    columns -> lab +x).
 
     Geometry (``tardis``: hklpy E6C with theta->mu, delta->gamma, gamma->delta):
     theta rotates the sample about libhkl +z, delta (in-plane 2theta) and
@@ -409,38 +519,46 @@ class RSMDataLoader_CSX:
 
     Frame columns: ``th`` = theta, ``tth`` = delta, ``tth2`` = gamma,
     ``chi`` = ``phi`` = 0, ``energy`` (eV) and ``wavelength`` (Angstrom, used
-    per frame so fixed-Q energy scans map correctly).
+    per frame so fixed-Q energy scans map correctly). ``df.attrs["csx"]``
+    holds the per-scan metadata that was used.
 
     Parameters
     ----------
     scans : int | Iterable[int]
-        CSX ``scan_id``(s).
+        CSX ``scan_id``(s), e.g. ``range(149289, 149319)``. In a series, dark
+        runs (``fccd.image == 'dark'``) and flatfield runs (``purpose ==
+        'flatfield'``) are not loaded as frames; a flatfield run in the
+        series is used as the flat field.
     catalog : tiled container, optional
-        Already-connected catalog of runs (indexable by scan_id). If omitted,
-        connects to ``uri`` + ``path`` (NSLS-II login may be required).
+        Already-connected ``csx/raw`` container. If omitted, connects to
+        ``uri`` + ``path`` (NSLS-II login may be required).
     beam_center : (V, H), optional
-        Pixel where delta = gamma = 0 in the beamline view; defaults to the
-        start document's ``fccd_intersection``.
-    energy_eV : float, optional
-        Overrides the monochromator energy (``pgm_energy_setpoint``).
-    energy_offset_eV : float
-        Added to the monochromator energy (calibration offset).
-    harmonic : int
-        Photon energy multiple used for the reflection (e.g. 3 for "lam/3").
+        Overrides ``fccd_intersection`` (beamline-view pixel of delta = gamma = 0).
+    energy_eV, energy_offset_eV, harmonic : optional
+        Override the monochromator energy, ``energy_shift`` and the harmonic.
     ub : (3, 3) array, optional
-        hklpy UB (libhkl frame, includes 2pi); defaults to ``tardis_UB`` in
-        each scan's configuration.
-    dark_scans : (gain8, gain2, gain1) scan ids, optional
-        Dark runs for each FastCCD gain (None entries are skipped).
+        Overrides ``tardis_UB`` (libhkl frame, includes 2pi).
+    dark_scans : (auto, x2, x1) scan ids, optional
+        Overrides the automatic dark search (None entries are skipped).
     dark : (3, Y, X) array, optional
-        Precomputed darks in raw orientation (overrides ``dark_scans``).
+        Precomputed darks in raw orientation (overrides dark_scans/auto).
+    auto_dark : bool
+        Search for darks when none are given.
     flat : (Y, X) array, optional
         Flat field in raw orientation.
+    flat_scan : int, optional
+        Flatfield run to compute ``flat`` from (csxtools ``calculate_flatfield``).
+    normalize_exposure : bool
+        Divide each frame by the FastCCD exposure time (ADU/s) so scans with
+        different counting times can be combined.
+    progress_callback : callable(done, total), optional
+        Called after each scan point is read.
     """
 
     TILED_URI = "https://tiled.nsls2.bnl.gov"
     TILED_PATH = "csx/raw"
     ENERGY_KEYS = ("pgm_energy_setpoint", "pgm_energy_readback", "pgm_energy")
+    DARK_GAINS = ("auto", "x2", "x1")
     BUILDER_KWARGS = {
         "sample_axes": ("z+", "x+", "y+"),
         "detector_axes": ("z+", "x+"),
@@ -448,6 +566,7 @@ class RSMDataLoader_CSX:
     }
     # libhkl lab frame (x: beam, z: theta axis) -> RSMBuilder frame (y: beam)
     _HKL_TO_LAB = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    _HARMONIC_RE = re.compile(r"lam(?:bda)?\s*/\s*(\d+)", re.IGNORECASE)
 
     def __init__(
         self,
@@ -462,13 +581,20 @@ class RSMDataLoader_CSX:
         pitch: float = 30e-6,
         beam_center: Tuple[float, float] | None = None,
         energy_eV: float | None = None,
-        energy_offset_eV: float = 0.0,
-        harmonic: int = 1,
+        energy_offset_eV: float | None = None,
+        harmonic: int | None = None,
         ub=None,
         dark_scans=None,
         dark=None,
+        auto_dark: bool = True,
+        dark_search_s: float = 1800.0,
         flat=None,
+        flat_scan: int | None = None,
+        auto_flat: bool = True,
+        normalize_exposure: bool = True,
         gain=(1, 4, 8),
+        workers: int = 6,
+        progress_callback=None,
     ):
         if isinstance(scans, numbers.Integral):
             scans = [scans]
@@ -484,26 +610,69 @@ class RSMDataLoader_CSX:
         self.pitch = float(pitch)
         self.beam_center = beam_center
         self.energy_eV = energy_eV
-        self.energy_offset_eV = float(energy_offset_eV)
-        self.harmonic = int(harmonic)
+        self.energy_offset_eV = energy_offset_eV
+        self.harmonic = harmonic
         self.ub = ub
         self.dark_scans = dark_scans
         self.dark = dark
+        self.auto_dark = bool(auto_dark)
+        self.dark_search_s = float(dark_search_s)
         self.flat = flat
+        self.flat_scan = flat_scan
+        self.auto_flat = bool(auto_flat)
+        self.normalize_exposure = bool(normalize_exposure)
         self.gain = tuple(gain)
+        self.workers = max(1, int(workers))
+        self.progress_callback = progress_callback
 
     # ------------------------------------------------------------------
     # tiled access (works with old "data"-container and newer flat streams)
     # ------------------------------------------------------------------
     def _connect(self):
         if self.catalog is None:
-            from tiled.client import from_uri
-
-            node = from_uri(self.uri, api_key=self.api_key)
+            node = tiled_connect(self.uri, api_key=self.api_key)
             for part in filter(None, self.path.split("/")):
                 node = node[part]
             self.catalog = node
         return self.catalog
+
+    def _find_run(self, scan):
+        cat = self._connect()
+        if not hasattr(cat, "search"):
+            return cat[scan]
+        from tiled.queries import Key
+
+        hits = cat.search(Key("scan_id") == int(scan))
+        if len(hits) == 0:
+            raise ValueError(f"RSMDataLoader_CSX: scan_id {scan} not found.")
+        return hits.values().last()
+
+    def _find_runs(self, scans):
+        """{scan_id: run} for all requested scans (one range query on tiled)."""
+        cat = self._connect()
+        wanted = set(scans)
+        if not hasattr(cat, "search"):
+            return {s: cat[s] for s in scans}
+        from tiled.queries import Key
+
+        hits = cat.search(Key("scan_id") >= min(wanted)).search(Key("scan_id") <= max(wanted))
+        runs = {}
+        for run in hits.values():
+            sid = run.metadata["start"].get("scan_id")
+            if sid in wanted:
+                runs[int(sid)] = run
+        missing = sorted(wanted - set(runs))
+        if missing:
+            raise ValueError(f"RSMDataLoader_CSX: scan_id(s) not found: {missing}")
+        return runs
+
+    def _run_kind(self, run):
+        start = run.metadata.get("start", {})
+        if (start.get(self.detector) or {}).get("image") == "dark":
+            return "dark"
+        if str(start.get("purpose") or "").strip().lower() == "flatfield":
+            return "flatfield"
+        return "light"
 
     @staticmethod
     def _stream(run, name):
@@ -517,11 +686,17 @@ class RSMDataLoader_CSX:
         return np.asarray(getattr(node, "values", node))
 
     @staticmethod
-    def _config(run, device, stream="primary"):
-        md = run[stream].metadata or {}
-        descs = md.get("descriptors") or [md]
-        conf = (descs[0].get("configuration") or {}).get(device) or {}
-        return conf.get("data") or {}
+    def _config(run, device):
+        """Configuration of ``device`` from the primary, else baseline, descriptor."""
+        for stream in ("primary", "baseline"):
+            if stream not in run:
+                continue
+            md = run[stream].metadata or {}
+            for desc in md.get("descriptors") or [md]:
+                conf = (desc.get("configuration") or {}).get(device)
+                if conf and conf.get("data"):
+                    return conf["data"]
+        return {}
 
     def _value(self, run, key, npts):
         """Per-point values from the primary stream, else the baseline reading."""
@@ -537,10 +712,9 @@ class RSMDataLoader_CSX:
     # ------------------------------------------------------------------
     # FastCCD images
     # ------------------------------------------------------------------
-    def _concat_cols(self, img, run):
+    def _concat_cols(self, img, conf):
         """Remove the virtual columns between the two FastCCD halves."""
         total = img.shape[-1]
-        conf = self._config(run, self.detector)
         rows, offset = conf.get(f"{self.detector}_fccd1_rows"), conf.get(f"{self.detector}_fccd1_row_offset")
         if rows is not None and offset is not None:
             rows, offset = int(rows), int(offset)
@@ -554,20 +728,44 @@ class RSMDataLoader_CSX:
             return img
         return np.concatenate((img[..., l0:l1], img[..., r0:r1]), axis=-1)
 
-    def _darks(self):
-        if self.dark is not None:
-            return np.asarray(self.dark, dtype=np.float32)
-        if not self.dark_scans:
-            return None
+    def _find_darks(self, run):
+        """scan_ids of the closest successful dark runs (auto, x2, x1) with the same exposure."""
         cat = self._connect()
+        if not hasattr(cat, "search"):
+            return None
+        from tiled.queries import Key
+
+        t0 = float(run.metadata["start"]["time"])
+        exp = self._config(run, self.detector).get(f"{self.detector}_cam_acquire_time")
+        near = cat.search(Key("time") > t0 - self.dark_search_s).search(
+            Key("time") < t0 + self.dark_search_s
+        ).search(Key(f"{self.detector}.image") == "dark")
+        found = []
+        for g in self.DARK_GAINS:
+            best = None
+            for dark_run in near.search(Key(f"{self.detector}.gain") == g).values():
+                md = dark_run.metadata
+                if (md.get("stop") or {}).get("exit_status") != "success":
+                    continue
+                if exp is not None:
+                    dexp = self._config(dark_run, self.detector).get(f"{self.detector}_cam_acquire_time")
+                    if dexp is None or abs(float(dexp) - float(exp)) > 0.002:
+                        continue
+                dt = abs(float(md["start"]["time"]) - t0)
+                if best is None or dt < best[0]:
+                    best = (dt, int(md["start"]["scan_id"]))
+            found.append(best[1] if best else None)
+        return tuple(found) if any(s is not None for s in found) else None
+
+    def _darks(self, dark_scans):
         planes = [None, None, None]
-        for i, scan in enumerate(list(self.dark_scans)[:3]):
+        for i, scan in enumerate(list(dark_scans)[:3]):
             if scan is None:
                 continue
-            node = self._stream(cat[int(scan)], "primary")[f"{self.detector}_image"]
+            node = self._stream(self._find_run(int(scan)), "primary")[f"{self.detector}_image"]
             raw = self._read(node)
             frames = fastccd_correct(raw, gain=(1, 1, 1)).reshape((-1,) + raw.shape[-2:])
-            with np.errstate(all="ignore"), warnings.catch_warnings():
+            with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
                 planes[i] = np.nanmean(frames, axis=0)
         shape = next((p.shape for p in planes if p is not None), None)
@@ -575,15 +773,40 @@ class RSMDataLoader_CSX:
             return None
         return np.stack([p if p is not None else np.zeros(shape, np.float32) for p in planes])
 
-    def _point_image(self, node, i, run, dark):
+    def _point_image(self, node, i, conf, dark, flat=None, exposure=None):
         """Mean beamline-view image (V, H) of scan point ``i``."""
         raw = np.asarray(node[i])
-        frames = fastccd_correct(raw, dark, self.flat, self.gain)
+        frames = fastccd_correct(raw, dark, flat, self.gain)
         frames = frames.reshape((-1,) + raw.shape[-2:])
-        frames = self._concat_cols(np.rot90(frames, k=-1, axes=(-2, -1)), run)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            return np.nanmean(frames, axis=0)
+        frames = self._concat_cols(np.rot90(frames, k=-1, axes=(-2, -1)), conf)
+        ok = np.isfinite(frames)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            img = (np.where(ok, frames, 0).sum(0) / ok.sum(0)).astype(np.float32)
+        if exposure:
+            img /= float(exposure)
+        return img
+
+    def _flat_from_run(self, run, dark, limits=(0.6, 1.4), chunk=20):
+        """csxtools ``calculate_flatfield`` on a flatfield run (raw orientation)."""
+        node = self._stream(run, "primary")[f"{self.detector}_image"]
+        total = np.zeros(node.shape[-2:], np.float64)
+        count = np.zeros(node.shape[-2:], np.int64)
+        for p in range(int(node.shape[0])):
+            nframes = int(node.shape[1]) if len(node.shape) > 3 else 1
+            for a in range(0, nframes, chunk):
+                raw = np.asarray(node[p, a:a + chunk] if len(node.shape) > 3 else node[p])
+                img = fastccd_correct(raw, dark, None, self.gain).reshape((-1,) + raw.shape[-2:])
+                ok = np.isfinite(img)
+                total += np.where(ok, img, 0).sum(0)
+                count += ok.sum(0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = (total / count).astype(np.float32)
+        # Median over illuminated pixels only: half of the CSX FastCCD is dead,
+        # which would otherwise drag csxtools' median-based window to ~0.
+        lit = mean[np.isfinite(mean) & (mean > 0.1 * np.nanpercentile(mean, 99))]
+        lo, hi = np.median(lit) * np.asarray(limits)
+        mean[(mean < lo) | (mean > hi)] = np.nan
+        return (np.nanmean(mean) / mean).astype(np.float32)
 
     # ------------------------------------------------------------------
     # Load
@@ -591,71 +814,150 @@ class RSMDataLoader_CSX:
     def _ub_lab(self, ub_hkl):
         return self._HKL_TO_LAB @ np.asarray(ub_hkl, dtype=np.float64).reshape(3, 3)
 
-    def load(self):
-        cat = self._connect()
-        dark = self._darks()
+    def _harmonic(self, start):
+        if self.harmonic is not None:
+            return int(self.harmonic)
+        m = self._HARMONIC_RE.search(str(start.get("purpose") or ""))
+        return int(m.group(1)) if m else 1
+
+    def _scan_meta(self, scan, run):
+        """Image node and the per-point angles/energy/UB of one scan."""
+        start = run.metadata.get("start", {})
+        prim = self._stream(run, "primary")
         key = f"{self.detector}_image"
+        if key not in prim:
+            raise ValueError(f"RSMDataLoader_CSX: scan {scan} has no '{key}' data.")
+        node = prim[key]
+        npts = int(node.shape[0])
+
+        angles = {m: self._value(run, f"tardis_{m}", npts) for m in ("theta", "delta", "gamma")}
+        missing = [m for m, v in angles.items() if v is None]
+        if missing:
+            raise ValueError(f"RSMDataLoader_CSX: scan {scan} lacks tardis {', '.join(missing)}.")
+
+        if self.energy_eV is not None:
+            mono = np.full(npts, float(self.energy_eV))
+        else:
+            mono = next(
+                (v for v in (self._value(run, k, npts) for k in self.ENERGY_KEYS) if v is not None),
+                None,
+            )
+            if mono is None:
+                raise ValueError(f"RSMDataLoader_CSX: no beamline energy in scan {scan}; pass energy_eV.")
+        shift = (
+            float(self.energy_offset_eV)
+            if self.energy_offset_eV is not None
+            else float(start.get("energy_shift") or 0.0)
+        )
+        harmonic = self._harmonic(start)
+        energy = harmonic * (mono + shift)
+
+        ub = self.ub if self.ub is not None else self._config(run, "tardis").get("tardis_UB")
+        if ub is None:
+            raise ValueError(f"RSMDataLoader_CSX: scan {scan} has no tardis_UB; pass ub.")
+
+        if self.dark is not None:
+            dark_scans = None
+        elif self.dark_scans:
+            dark_scans = tuple(self.dark_scans)
+        else:
+            dark_scans = self._find_darks(run) if self.auto_dark else None
+
+        conf = self._config(run, self.detector)
+        exposure = conf.get(f"{self.detector}_cam_acquire_time")
+        exposure = float(exposure) if exposure else None
+
+        info = {
+            "scan_id": scan,
+            "plan_name": start.get("plan_name"),
+            "purpose": start.get("purpose"),
+            "sample": start.get("sample"),
+            "npts": npts,
+            "frames_per_point": int(np.prod(node.shape[1:-2])) if len(node.shape) > 3 else 1,
+            "exposure_s": exposure,
+            "energy_eV": [float(energy.min()), float(energy.max())],
+            "energy_shift_eV": shift,
+            "harmonic": harmonic,
+            "beam_center": start.get(f"{self.detector}_intersection"),
+            "dark_scans": dark_scans,
+            "ub_hkl": np.asarray(ub, dtype=float).tolist(),
+        }
+        return {
+            "run": run, "node": node, "npts": npts, "angles": angles, "energy": energy,
+            "ub": self._ub_lab(ub), "dark_scans": dark_scans,
+            "conf": conf, "exposure": exposure, "info": info,
+        }
+
+    def _dark_for(self, dark_scans, cache):
+        if self.dark is not None:
+            return np.asarray(self.dark, dtype=np.float32)
+        if not dark_scans:
+            return None
+        if dark_scans not in cache:
+            cache[dark_scans] = self._darks(dark_scans)
+        return cache[dark_scans]
+
+    def load(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        runs = self._find_runs(self.scans)
+        kinds = {s: self._run_kind(runs[s]) for s in self.scans}
+        light = [s for s in self.scans if kinds[s] == "light"]
+        if not light:
+            raise ValueError("RSMDataLoader_CSX: no light (data) runs among the requested scans.")
+        skipped = {s: k for s, k in kinds.items() if k != "light"}
+
+        dark_cache = {}
+        flat, flat_scan = self.flat, self.flat_scan
+        if flat is None and flat_scan is None and self.auto_flat:
+            flat_scan = next((s for s in self.scans if kinds[s] == "flatfield"), None)
+        if flat is None and flat_scan is not None:
+            frun = runs.get(flat_scan) or self._find_run(flat_scan)
+            fdarks = self.dark_scans or (self._find_darks(frun) if self.auto_dark else None)
+            flat = self._flat_from_run(frun, self._dark_for(tuple(fdarks) if fdarks else None, dark_cache))
+
+        metas = [self._scan_meta(scan, runs[scan]) for scan in light]
+        total = sum(m["npts"] for m in metas)
+        done = 0
 
         rows = []
         ubs = []
         view_shape = None
-        beam_center = self.beam_center
-        for scan in self.scans:
-            run = cat[scan]
-            start = run.metadata.get("start", {})
-            prim = self._stream(run, "primary")
-            if key not in prim:
-                raise ValueError(f"RSMDataLoader_CSX: scan {scan} has no '{key}' data.")
-            node = prim[key]
-            npts = int(node.shape[0])
+        for scan, meta in zip(light, metas):
+            dark = self._dark_for(meta["dark_scans"], dark_cache)
+            exposure = meta["exposure"] if self.normalize_exposure else None
 
-            th = self._value(run, "tardis_theta", npts)
-            delta = self._value(run, "tardis_delta", npts)
-            gamma = self._value(run, "tardis_gamma", npts)
-            if th is None or delta is None or gamma is None:
-                raise ValueError(f"RSMDataLoader_CSX: scan {scan} lacks tardis theta/delta/gamma.")
-
-            if self.energy_eV is not None:
-                mono = np.full(npts, float(self.energy_eV))
-            else:
-                mono = next(
-                    (v for v in (self._value(run, k, npts) for k in self.ENERGY_KEYS) if v is not None),
-                    None,
-                )
-                if mono is None:
-                    raise ValueError(f"RSMDataLoader_CSX: no beamline energy in scan {scan}; pass energy_eV.")
-            energy = self.harmonic * (mono + self.energy_offset_eV)
-
-            ub = self.ub if self.ub is not None else self._config(run, "tardis").get("tardis_UB")
-            if ub is None:
-                raise ValueError(f"RSMDataLoader_CSX: scan {scan} has no tardis_UB; pass ub.")
-            ub = self._ub_lab(ub)
-
-            if beam_center is None:
-                beam_center = start.get(f"{self.detector}_intersection")
-
-            for i in range(npts):
-                img = self._point_image(node, i, run, dark)
-                if view_shape is None:
-                    view_shape = img.shape
-                elif img.shape != view_shape:
-                    raise ValueError("RSMDataLoader_CSX: inconsistent image shapes across scans.")
-                rows.append(
-                    {
-                        "scan_number": scan,
-                        "data_number": i + 1,
-                        # beamline view -> builder view: B[i, j] = A[nV-1-j, nH-1-i]
-                        "intensity": np.ascontiguousarray(img[::-1, ::-1].T),
-                        "th": th[i],
-                        "chi": 0.0,
-                        "phi": 0.0,
-                        "tth": delta[i],
-                        "tth2": gamma[i],
-                        "energy": energy[i],
-                        "wavelength": 12398.419843320026 / energy[i],
-                    }
-                )
-                ubs.append(ub)
+            node, conf, angles, energy = meta["node"], meta["conf"], meta["angles"], meta["energy"]
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                futures = [
+                    pool.submit(self._point_image, node, i, conf, dark, flat, exposure)
+                    for i in range(meta["npts"])
+                ]
+                for i, fut in enumerate(futures):
+                    img = fut.result()
+                    done += 1
+                    if self.progress_callback is not None:
+                        self.progress_callback(done, total)
+                    if view_shape is None:
+                        view_shape = img.shape
+                    elif img.shape != view_shape:
+                        raise ValueError("RSMDataLoader_CSX: inconsistent image shapes across scans.")
+                    rows.append(
+                        {
+                            "scan_number": scan,
+                            "data_number": i + 1,
+                            # beamline view -> builder view: B[i, j] = A[nV-1-j, nH-1-i]
+                            "intensity": np.ascontiguousarray(img[::-1, ::-1].T),
+                            "th": angles["theta"][i],
+                            "chi": 0.0,
+                            "phi": 0.0,
+                            "tth": angles["delta"][i],
+                            "tth2": angles["gamma"][i],
+                            "energy": energy[i],
+                            "wavelength": 12398.419843320026 / energy[i],
+                        }
+                    )
+                    ubs.append(meta["ub"])
 
         if not rows:
             raise ValueError("RSMDataLoader_CSX: no frames loaded.")
@@ -666,6 +968,9 @@ class RSMDataLoader_CSX:
             df["ub"] = ubs
 
         n_v, n_h = view_shape
+        beam_center = self.beam_center or next(
+            (m["info"]["beam_center"] for m in metas if m["info"]["beam_center"] is not None), None
+        )
         if beam_center is None:
             beam_center = ((n_v - 1) / 2.0, (n_h - 1) / 2.0)
         v0, h0 = (float(c) for c in beam_center)
@@ -678,6 +983,15 @@ class RSMDataLoader_CSX:
             ypixels=n_h,
             energy=float(np.mean(df["energy"])) / 1000.0,
         )
+        df.attrs["csx"] = {
+            "scans": [m["info"] for m in metas],
+            "skipped": skipped,
+            "flat_scan": flat_scan,
+            "intensity_units": "ADU/s" if self.normalize_exposure else "ADU",
+            "beam_center_view": [v0, h0],
+            "distance_m": self.distance,
+            "pitch_m": self.pitch,
+        }
         return setup, UB, df
 
 

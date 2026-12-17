@@ -55,6 +55,7 @@ import vtkmodules.vtkRenderingOpenGL2  # noqa – required
 # the above two imports are needed to ensure the appropriate VTK rendering and interaction styles are registered, even if we don't directly reference them in the code
 
 from voxel.features.base import FeatureContext
+from voxel.metadata import META
 from voxel.features.tomo import ui as tomo_ui
 from voxel.features.tomo.feature import TomographyFeature
 from voxel.features.tomo import pipeline as tomo_pipeline
@@ -221,9 +222,10 @@ def create_tomo_server():
     ##########################
     # Trame server and state #
     ##########################
-    server = get_server(name="tomo_app")
+    tomo_meta = META["apps"]["tomo"]
+    server = get_server(name=tomo_meta["server_name"])
     state, ctrl = server.state, server.controller
-    install_favicon(server, "Voxel · Tomography")
+    install_favicon(server, tomo_meta["tab_title"])
     # Chat panel / assistant button styles (static, browser-cached).
     server.enable_module({
         "serve": {"voxel_ui": str(Path(__file__).resolve().parents[2] / "ui" / "web")},
@@ -1441,7 +1443,7 @@ def create_tomo_server():
     # File menu items call app-level handlers (open/save), every other op appends a
     # pipeline block via ctrl.tomo_add_op 
     with SinglePageWithDrawerLayout(server) as layout:
-        layout.title.set_text("Voxel -> Tomography")
+        layout.title.set_text(tomo_meta["header_title"])
 
         with layout.toolbar:
             v3.VSpacer()
@@ -1809,14 +1811,16 @@ def create_tomo_server():
 
     return server
 
-def run_server(port=0, host="localhost", open_browser=True):
+def run_server(port=META["server"]["port"], host=META["server"]["host"], open_browser=True):
     create_tomo_server().start(port=port, host=host, open_browser=open_browser)
 
 def main(argv=None):
     # CLI
-    parser = argparse.ArgumentParser(description="Tomography Web Application using Trame")
-    parser.add_argument("--port", type=int, default=0, help="Port to bind the Trame server (0 = auto)")
-    parser.add_argument("--host", type=str, default="localhost", help="Host to run the server on (default: localhost)")
+    srv = META["server"]
+    parser = argparse.ArgumentParser(description=META["apps"]["tomo"]["cli_description"])
+    parser.add_argument("--version", action="version", version=f"%(prog)s {META['app']['version']}")
+    parser.add_argument("--port", type=int, default=srv["port"], help="Port to bind the Trame server (0 = auto)")
+    parser.add_argument("--host", type=str, default=srv["host"], help=f"Host to run the server on (default: {srv['host']})")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
     run_server(port=args.port, host=args.host, open_browser=not args.no_browser)

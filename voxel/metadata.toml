@@ -1,0 +1,89 @@
+# Voxel application metadata and configuration defaults.
+# Keep [app].version / [app].description in sync with pixi.toml.
+# Environment variables (noted per key) override these values at runtime.
+
+[app]
+name = "Voxel"
+version = "0.1.0"
+description = "Web-based 3D reciprocal-space map (RSM) visualization built with Trame and VTK."
+
+[server]
+host = "localhost"
+port = 0  # 0 = pick a free port
+
+[apps.rsm]
+server_name = "voxel_web"
+subtitle = "3D RSM"
+tab_title = "Voxel"
+cli_description = "Launch the Voxel (Napari ResView) web application using Trame."
+
+[apps.tomo]
+server_name = "tomo_app"
+subtitle = "Tomography"
+tab_title = "Voxel · Tomography"
+header_title = "Voxel -> Tomography"
+cli_description = "Tomography Web Application using Trame"
+
+[assistant]
+max_tool_rounds = 12
+max_dir_entries = 200
+max_images_in_context = 2
+max_image_edge = 768  # px
+
+[assistant.python]
+timeout = 120.0      # s; env VOXEL_CHAT_PY_TIMEOUT
+max_output = 8000    # chars
+auto_run = false     # run model-written code without asking; env VOXEL_CHAT_PY_AUTORUN
+
+[assistant.llm]
+provider = "nsls2-claude"  # a key of [assistant.llm.providers]; env VOXEL_LLM_PROVIDER
+thinking = false     # reasoning (slower; not used for api = "anthropic"); env VOXEL_LLM_THINKING
+timeout = 600.0      # s; env VOXEL_LLM_TIMEOUT
+
+# Provider keys:
+#   api           "chat" (OpenAI Chat Completions) | "responses" (OpenAI Responses) | "anthropic" (Messages)
+#   base_url      env VOXEL_LLM_BASE_URL overrides
+#   model         default model; env VOXEL_LLM_MODEL overrides; empty = first model from /models (api = "chat" only)
+#   models        choices offered in the assistant's model menu and by /model
+#   label         provider name shown in the menu
+#   auth          "bearer" (Authorization: Bearer) | "x-api-key"
+#   api_key_env   env var holding the key; VOXEL_LLM_API_KEY always takes precedence
+#   api_key_file  file holding the key, used when the env vars are unset (env VOXEL_LLM_API_KEY_FILE)
+# Never put a key itself in this file.
+
+# irmo (llama.cpp on the GPU node). Run `irmo connect --api` there, then `ssh -N irmo` here.
+[assistant.llm.providers.irmo]
+label = "irmo (local)"
+api = "chat"
+base_url = "http://localhost:8000/v1"
+model = "nemotron-3.5-super-vl"  # must match the model irmo is serving
+models = ["nemotron-3.5-super-vl"]
+auth = "bearer"
+api_key_env = ""
+api_key_file = "~/.irmo-agent/vllm_api_key"  # copy from the node, mode 600
+
+# NSLS-II AI Foundry gateway, GPT / Llama models. Key: $AIFAPIM_API_KEY, else the file (mode 600).
+[assistant.llm.providers.nsls2]
+label = "NSLS-II GPT/Llama"
+api = "responses"
+base_url = "https://hermes.nsls2.bnl.gov/openai/v1"
+model = "gpt-5.5"
+models = [
+    "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-4.1", "gpt-4.1-mini",
+    "Llama-4-Maverick-17B-128E-Instruct-FP8", "Llama-3.3-70B-Instruct",
+]
+auth = "x-api-key"
+api_key_env = "AIFAPIM_API_KEY"
+api_key_file = "~/.config/voxel/aifapim_api_key"
+
+# NSLS-II AI Foundry gateway, Claude models (same key).
+[assistant.llm.providers.nsls2-claude]
+label = "NSLS-II Claude"
+api = "anthropic"
+base_url = "https://hermes.nsls2.bnl.gov/anthropic"
+model = "claude-opus-4-8"
+models = ["claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5"]
+auth = "x-api-key"
+api_key_env = "AIFAPIM_API_KEY"
+api_key_file = "~/.config/voxel/aifapim_api_key"
+max_tokens = 8192  # required by the Messages API
