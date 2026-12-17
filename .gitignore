@@ -43,3 +43,6 @@ Dockerfile
 
 tomo_viewer.py
 tomo_notes.txt
+# Large generated RSM outputs
+rsm_grid.npz
+rsm_grid.tiff

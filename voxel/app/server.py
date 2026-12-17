@@ -4185,8 +4185,9 @@ def run_server(
     host: str = META["server"]["host"],
     open_browser: bool = True,
 ):
-    server = create_server()
-    server.start(port=port, host=host, open_browser=open_browser)
+    from voxel.app.launch import start_server
+
+    start_server(create_server(), port=port, host=host, open_browser=open_browser)
 
 
 if __name__ == "__main__":

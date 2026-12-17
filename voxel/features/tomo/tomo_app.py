@@ -1812,7 +1812,9 @@ def create_tomo_server():
     return server
 
 def run_server(port=META["server"]["port"], host=META["server"]["host"], open_browser=True):
-    create_tomo_server().start(port=port, host=host, open_browser=open_browser)
+    from voxel.app.launch import start_server
+
+    start_server(create_tomo_server(), port=port, host=host, open_browser=open_browser)
 
 def main(argv=None):
     # CLI
